@@ -1,0 +1,125 @@
+id: localagi-agents-exposed
+
+info:
+  name: LocalAGI - Unauthenticated Agent Pool API Exposed
+  author: popy21
+  severity: high
+  description: |
+    LocalAGI (mudler/LocalAGI) est une plateforme d'agents IA auto-hébergée,
+    de l'auteur de LocalAI mais distincte de l'API LocalAI : un serveur Go/Fiber
+    lancé par la sous-commande serve, qui sert l'interface React sous /app et
+    l'API de pilotage des agents sous /api. L'authentification n'existe que si
+    l'opérateur fournit des clés. cmd/env.go ne lit LOCALAGI_API_KEYS que si la
+    variable est non vide (if apiKeysEnv := os.Getenv("LOCALAGI_API_KEYS");
+    apiKeysEnv != "") et écoute par défaut sur toutes les interfaces
+    (LocalAGIURL: envOrDefault("LOCALAGI_BASE_URL", ":3000")) ;
+    webui/routes.go n'installe le middleware de clé que si des clés existent
+    (if len(app.config.ApiKeys) > 0 { ... webapp.Use(v2keyauth.New(*kaConfig))
+    }). Le docker-compose.yaml du dépôt publie le service localagi en
+    8080:3000 et ne définit aucune LOCALAGI_API_KEYS : l'interface et l'API y
+    sont entièrement ouvertes, sur le port 8080 en compose comme sur le port
+    3000 du binaire.
+    GET /api/agents est le tableau de bord de l'interface : c.JSON(fiber.Map{
+    "agents": agents, "agentCount": len(agents), "actions":
+    len(services.AvailableActions), "connectors":
+    len(services.AvailableConnectors), "statuses": statuses}). fiber.Map est
+    une map Go : encoding/json en trie les clés, d'où actions, agentCount,
+    agents, connectors, statuses. agents est la liste triée des noms
+    (pool.List(), nil — donc null — sur un pool vide), statuses une map nom →
+    booléen (!agent.Paused()).
+    Relevé sur une réplique — commit 7aa0c8f (2026-10-16) compilé avec Go,
+    lancé par serve, LOCALAGI_BASE_URL=127.0.0.1:3911, un pool.json de deux
+    agents. Sans aucun en-tête, GET /api/agents rend 200, application/json,
+    132 octets :
+    {"actions":40,"agentCount":2,"agents":["researcher","support-bot"],"connectors":9,"statuses":{"researcher":true,"support-bot":true}}
+    ; sur un pool vide, 72 octets :
+    {"actions":40,"agentCount":0,"agents":null,"connectors":9,"statuses":{}}
+    . GET /api/agent/support-bot/config rend la configuration stockée entière
+    (webui/app.go, GetAgentConfig : return c.JSON(config), aucun filtrage),
+    1783 octets ouverts sur {"connectors":[{"type":"irc","config":"{\"server\":
+    ; un nom inconnu rend 500 {"error":"Agent not found"}. GET / rend 302 vers
+    /app, sans corps : ni le statut ni la redirection ne disent rien.
+    Contrôle négatif sur la même réplique, LOCALAGI_API_KEYS posée : sans
+    en-tête, /api/agents et /api/agent/support-bot/config rendent 401,
+    WWW-Authenticate: Bearer et la page de connexion HTML de 11443 octets ;
+    avec Authorization: Bearer et la bonne clé, le document est le même : le
+    constat tient à l'absence d'en-tête.
+  impact: |
+    Un anonyme inventorie les agents, leur état (actif ou en pause) et le
+    nombre d'actions et de connecteurs du serveur, puis lit et exporte la
+    configuration complète de chacun par GET /api/agent/<nom>/config et GET
+    /settings/export/<nom> (même document, en pièce jointe <nom>.json). Sur la
+    réplique, cette configuration rend telle quelle la clé saisie pour
+    l'agent ("api_key":"sk-replica-not-a-real-key") et son api_url, son
+    system_prompt et la configuration de ses connecteurs, une chaîne JSON
+    rendue verbatim ; d'après core/state/config.go, elle porte aussi
+    local_rag_api_key, et services/connectors/slack.go lit appToken et
+    botToken dans la configuration d'un connecteur Slack. La clé LLM globale
+    (LOCALAGI_LLM_API_KEY) n'apparaît pas dans la configuration stockée d'un
+    agent qui n'en a pas : "api_key":"" sur la réplique. webui/routes.go
+    enregistre sous le même middleware absent POST /api/agent/create, DELETE
+    /api/agent/:name, PUT /api/agent/:name/config, POST /api/chat/:name et
+    POST /api/action/:name/run : ces routes de création et de pilotage n'ont
+    pas été exercées.
+  remediation: |
+    Définir LOCALAGI_API_KEYS (une ou plusieurs clés fortes, séparées par des
+    virgules) : le middleware v2keyauth est alors installé en tête de
+    registerRoutes, devant l'interface /app et toute l'API, et l'anonyme
+    reçoit 401. Lier le serveur à 127.0.0.1
+    (LOCALAGI_BASE_URL=127.0.0.1:3000, ou publier 127.0.0.1:8080:3000 dans le
+    compose) ou ne l'exposer que derrière un reverse proxy authentifiant.
+    Une instance restée ouverte a pu être lue : changer les clés d'API et les
+    jetons de connecteurs stockés dans la configuration des agents, et relire
+    la liste des agents pour en repérer un qui n'aurait pas été créé par
+    l'opérateur. Vérifier depuis l'extérieur que GET /api/agents rend 401.
+  reference:
+    - https://github.com/mudler/LocalAGI
+    - https://github.com/mudler/LocalAGI/blob/main/webui/routes.go
+    - https://github.com/mudler/LocalAGI/blob/main/webui/app.go
+    - https://github.com/mudler/LocalAGI/blob/main/cmd/env.go
+    - https://github.com/mudler/LocalAGI/blob/main/core/state/config.go
+    - https://github.com/mudler/LocalAGI/blob/main/docker-compose.yaml
+  metadata:
+    max-request: 1
+    vendor: mudler
+    product: localagi
+  tags: ai,llm,agent,localagi,exposure,unauth,misconfig
+
+http:
+  # Une seule lecture, en GET, sans corps ni en-tête : GET /api/agents, qui
+  # liste le pool et ne lance rien. La configuration des agents n'est pas lue :
+  # elle porte leurs clés, et le constat n'a pas besoin de les recopier dans un
+  # rapport. GET / n'est pas lu — un 302 vers /app, sans corps.
+  #
+  # Rien d'autre n'est touché : POST /api/agent/create crée un agent, PUT
+  # /api/agent/:name/pause et /start le pilotent, POST /api/chat/:name et
+  # /api/action/:name/run le font travailler. Aucun en-tête Authorization,
+  # x-api-key ni cookie token : c'est l'accès anonyme qui est constaté.
+  - method: GET
+    path:
+      - "{{BaseURL}}/api/agents"
+
+    matchers:
+      # Le document entier du tableau de bord, ancré au début du corps, dans
+      # l'ordre où encoding/json écrit les clés triées de fiber.Map : actions
+      # et agentCount, deux entiers ; agents, null ou une liste de noms ;
+      # connectors, un entier ; statuses, un objet. C'est la conjonction
+      # d'agentCount, de connectors et de statuses qui nomme le produit.
+      # L'ancrage écarte une page HTML ou un document qui citerait la
+      # réponse ; les \s* absorbent l'intermédiaire qui réindente.
+      - type: dsl
+        name: agents
+        dsl:
+          - 'regex("^\\{\\s*\"actions\"\\s*:\\s*[0-9]+\\s*,\\s*\"agentCount\"\\s*:\\s*[0-9]+\\s*,\\s*\"agents\"\\s*:\\s*(?:null|\\[\\s*(?:\"(?:[^\"\\\\]|\\\\.)*\"\\s*(?:,\\s*\"(?:[^\"\\\\]|\\\\.)*\"\\s*)*)?\\])\\s*,\\s*\"connectors\"\\s*:\\s*[0-9]+\\s*,\\s*\"statuses\"\\s*:\\s*\\{", trim_space(body))'
+
+    # Aucun matcher de statut : sous LOCALAGI_API_KEYS l'anonyme reçoit 401 et
+    # une page HTML, et un intermédiaire peut rendre 200 sur tout.
+
+    extractors:
+      # Les noms des agents — ceux que /api/agent/<nom>/config prend dans son
+      # chemin. « strings » écarte un élément qui ne serait pas une chaîne ;
+      # un pool vide (agents: null) n'en rend aucun.
+      - type: json
+        name: agents
+        json:
+          - '.agents[]? | strings'

@@ -58634,3 +58634,390 @@ def test_parlant_matcher_compiles_and_fires_against_a_live_server():
             ((200, PARLANT_HEALTHY_BODY), (200, OTHER_FASTAPI_OPENAPI_BODY))):
         _, hits, _ = scan(healthz, openapi)
         assert hits == 0, (healthz[1][:120], openapi[1][:120])
+
+
+# --------------------------------------------------------------------------
+# LocalAGI (mudler/LocalAGI) : plateforme d'agents IA auto-hébergée, serveur
+# Go/Fiber lancé par la sous-commande serve, distinct de l'API LocalAI. Le
+# middleware de clé n'est installé que si LOCALAGI_API_KEYS est non vide ; le
+# docker-compose.yaml du dépôt n'en pose aucune et publie 8080:3000.
+#
+# Ce que cette section amarre, et qui ne se devine pas :
+#
+#   - les corps relevés sont ceux d'une réplique : commit 7aa0c8f compilé avec
+#     Go, lancé par serve sur 127.0.0.1:3911, un pool.json de deux agents ;
+#   - fiber.Map est une map : encoding/json en trie les clés, d'où actions,
+#     agentCount, agents, connectors, statuses — et non l'ordre du code ;
+#   - pool.List() rend nil sur un pool vide : "agents":null, pas [] ;
+#   - sous LOCALAGI_API_KEYS, l'anonyme reçoit 401, WWW-Authenticate: Bearer
+#     et une page de connexion HTML de 11443 octets ; avec la bonne clé, le
+#     même document.
+
+LOCALAGI_TEMPLATE = os.path.join(TEMPLATES_DIR, "exposure",
+                                 "localagi-agents-exposed.yaml")
+
+LOCALAGI_AGENTS_ROUTE = "/api/agents"
+
+# Verbatim, réplique : GET /api/agents sans en-tête, LOCALAGI_API_KEYS absente,
+# deux agents actifs. 132 octets.
+LOCALAGI_AGENTS_BODY = (
+    '{"actions":40,"agentCount":2,"agents":["researcher","support-bot"],"conn'
+    'ectors":9,"statuses":{"researcher":true,"support-bot":true}}')
+
+# Verbatim, réplique : le même serveur sur un répertoire d'état vide. 72 octets.
+LOCALAGI_EMPTY_BODY = (
+    '{"actions":40,"agentCount":0,"agents":null,"connectors":9,"statuses":{}}')
+
+# Verbatim, réplique : le début de GET /api/agent/support-bot/config (1783
+# octets), jusqu'à la description ; la suite (model, api_url, api_key,
+# system_prompt, puis les drapeaux) n'est pas recopiée.
+LOCALAGI_CONFIG_HEAD = (
+    '{"connectors":[{"type":"irc","config":"{\\"server\\":\\"127.0.0.1\\",\\"'
+    'port\\":\\"6697\\",\\"nickname\\":\\"supportbot\\",\\"channel\\":\\"#sup'
+    'port\\"}"}],"actions":[{"name":"search","config":"{}"}],"dynamic_prompts'
+    '":null,"mcp_servers":null,"mcp_prepare_script":"","filters":null,"descri'
+    'ption":"Answers customer questions",')
+LOCALAGI_CONFIG_BODY = LOCALAGI_CONFIG_HEAD[:-1] + "}"
+
+# Verbatim, réplique : un nom d'agent inconnu (errorJSONMessage, en 500), GET
+# /api/agent/support-bot, et une route que Fiber ne monte pas (text/plain).
+LOCALAGI_AGENT_NOT_FOUND_BODY = '{"error":"Agent not found"}'
+LOCALAGI_AGENT_ACTIVE_BODY = '{"active":true}'
+LOCALAGI_NOT_FOUND_BODY = "Cannot GET /api/nonexistent"
+
+# Verbatim, réplique sous LOCALAGI_API_KEYS : les quatre premières lignes de la
+# page de connexion rendue en 401 à l'anonyme (11443 octets, sha256
+# 3c9ec76ebafeaa7b…). La page n'a pas de <title>.
+LOCALAGI_LOGIN_PAGE_HEAD = (
+    '<!DOCTYPE html>\n<html lang="en">\n<meta charset="UTF-8">\n<meta name="v'
+    'iewport" content="width=device-width, initial-scale=1.0">\n')
+
+
+def localagi_compact(document):
+    """encoding/json : compact, clés de map triées."""
+    return json.dumps(document, separators=(",", ":"), sort_keys=True,
+                      ensure_ascii=False)
+
+
+def localagi_dashboard(base=LOCALAGI_AGENTS_BODY, drop=(), **changes):
+    """
+    Le tableau de bord relevé, une clé changée ou retirée. Le test des fixtures
+    vérifie que la sérialisation compacte, clés triées, rend octet pour octet
+    les corps relevés — c'est ce qui autorise à composer avec elle ceux que la
+    réplique n'a pas rendus.
+    """
+    document = json.loads(base)
+    for key in drop:
+        del document[key]
+    document.update(changes)
+    return localagi_compact(document)
+
+
+# Composé : un agent en pause (statuses[nom] = !agent.Paused()), et un nom
+# d'agent qui porte un guillemet et une barre oblique inverse échappés.
+LOCALAGI_PAUSED_BODY = localagi_dashboard(
+    statuses={"researcher": False, "support-bot": True})
+LOCALAGI_ESCAPED_NAME_BODY = localagi_dashboard(
+    agentCount=1, agents=['say "hi" \\ bye'],
+    statuses={'say "hi" \\ bye': True})
+
+# Les corps relevés réindentés par un intermédiaire.
+LOCALAGI_REINDENTED_BODY = json.dumps(json.loads(LOCALAGI_AGENTS_BODY),
+                                      indent=2)
+LOCALAGI_REINDENTED_EMPTY_BODY = json.dumps(json.loads(LOCALAGI_EMPTY_BODY),
+                                            indent=2)
+
+# Le tableau de bord recopié sous une clé, ou cité dans une page.
+LOCALAGI_QUOTED_BODY = '{"localagi":%s,"checked_at":0}' % LOCALAGI_AGENTS_BODY
+LOCALAGI_QUOTED_IN_HTML_BODY = (
+    "<html><body><pre>%s</pre></body></html>" % LOCALAGI_AGENTS_BODY)
+
+# Un tableau de bord amputé, réordonné ou d'une autre forme.
+LOCALAGI_NO_CONNECTORS_BODY = localagi_dashboard(drop=("connectors",))
+LOCALAGI_NO_STATUSES_BODY = localagi_dashboard(drop=("statuses",))
+LOCALAGI_NO_AGENT_COUNT_BODY = localagi_dashboard(drop=("agentCount",))
+LOCALAGI_STRING_COUNT_BODY = localagi_dashboard(agentCount="2")
+LOCALAGI_LIST_STATUSES_BODY = localagi_dashboard(
+    statuses=[{"name": "researcher", "active": True}])
+LOCALAGI_OBJECT_AGENTS_BODY = localagi_dashboard(
+    agents=[{"name": "researcher"}, {"name": "support-bot"}])
+LOCALAGI_SOURCE_ORDER_BODY = (
+    '{"agents":["researcher","support-bot"],"agentCount":2,"actions":40,"conn'
+    'ectors":9,"statuses":{"researcher":true,"support-bot":true}}')
+
+
+def localagi_block():
+    doc = load(LOCALAGI_TEMPLATE)
+    blocks = [b for b in (doc.get("http") or [])
+              if "{{BaseURL}}%s" % LOCALAGI_AGENTS_ROUTE
+              in (b.get("path") or [])]
+    assert blocks, "le template n'interroge pas GET /api/agents"
+    return blocks[0]
+
+
+def localagi_matcher():
+    found = [m for m in localagi_block().get("matchers") or []
+             if m.get("name") == "agents"]
+    assert len(found) == 1, "matcher 'agents' absent ou en double"
+    return found[0]
+
+
+def localagi_fires(status, body):
+    """Un bloc, une requête : `body` est la réponse que le moteur juge."""
+    return dsl_matcher_hits(localagi_matcher(), [(status, body)])
+
+
+def test_localagi_fixtures_hold_the_bodies_read_on_the_replica():
+    assert len(LOCALAGI_AGENTS_BODY.encode("utf-8")) == 132, (
+        "le Content-Length relevé")
+    assert len(LOCALAGI_EMPTY_BODY.encode("utf-8")) == 72
+    for body in (LOCALAGI_AGENTS_BODY, LOCALAGI_EMPTY_BODY):
+        assert localagi_dashboard(base=body) == body, (
+            "la sérialisation compacte ne rend plus le corps relevé : les "
+            "corps composés ne diraient plus rien du serveur réel"
+        )
+        assert list(json.loads(body)) == [
+            "actions", "agentCount", "agents", "connectors", "statuses"], (
+            "encoding/json trie les clés de fiber.Map")
+    document = json.loads(LOCALAGI_AGENTS_BODY)
+    assert document["agents"] == ["researcher", "support-bot"], (
+        "pool.List() trie les noms")
+    assert document["agentCount"] == len(document["agents"])
+    assert document["statuses"] == {"researcher": True, "support-bot": True}
+    empty = json.loads(LOCALAGI_EMPTY_BODY)
+    assert empty["agents"] is None and empty["statuses"] == {}, (
+        "un pool vide : agents null, statuses vide")
+
+    config = json.loads(LOCALAGI_CONFIG_BODY)
+    assert list(config)[:2] == ["connectors", "actions"], (
+        "AgentConfig s'ouvre sur connectors puis actions")
+    assert json.loads(config["connectors"][0]["config"])["server"] == (
+        "127.0.0.1"), "la configuration du connecteur est une chaîne JSON"
+    assert json.loads(LOCALAGI_AGENT_NOT_FOUND_BODY) == {
+        "error": "Agent not found"}
+    assert LOCALAGI_LOGIN_PAGE_HEAD.startswith("<!DOCTYPE html>")
+
+
+def test_localagi_probe_reads_the_dashboard_and_nothing_else():
+    doc = load(LOCALAGI_TEMPLATE)
+    assert request_routes(doc) == {("GET", LOCALAGI_AGENTS_ROUTE)}, (
+        "le template ne lit que /api/agents : la configuration des agents "
+        "porte leurs clés, et les routes de création et de pilotage ne sont "
+        "jamais appelées"
+    )
+    assert len(doc["http"]) == 1
+    block = localagi_block()
+    assert block.get("path") == ["{{BaseURL}}%s" % LOCALAGI_AGENTS_ROUTE]
+    assert str(block.get("method", "GET")).upper() == "GET"
+    assert not block.get("body") and not block.get("raw"), (
+        "aucune requête ne porte de corps")
+    assert not block.get("headers"), (
+        "aucun en-tête : avec la bonne clé, le serveur rend le même document")
+    assert not block.get("req-condition"), "une seule requête"
+    info = doc["info"]
+    meta = info.get("metadata") or {}
+    assert meta.get("max-request") == 1
+    assert meta.get("vendor") == "mudler"
+    assert meta.get("product") == "localagi", (
+        "un produit distinct de localai, que le pack couvre déjà")
+    assert info["severity"] == "high"
+
+    description = re.sub(r"\s+", " ", info["description"])
+    for quote in (
+            'if apiKeysEnv := os.Getenv("LOCALAGI_API_KEYS"); '
+            'apiKeysEnv != ""',
+            'LocalAGIURL: envOrDefault("LOCALAGI_BASE_URL", ":3000")',
+            "if len(app.config.ApiKeys) > 0 { ... "
+            "webapp.Use(v2keyauth.New(*kaConfig)) }",
+            '"agentCount": len(agents)',
+            "len(services.AvailableConnectors)",
+            "return c.JSON(config)",
+            "8080:3000"):
+        assert quote in description, (
+            f"ce qui fonde le défaut est relevé à la source — {quote}")
+    for fragment in (LOCALAGI_AGENTS_BODY, LOCALAGI_EMPTY_BODY,
+                     LOCALAGI_CONFIG_HEAD[:LOCALAGI_CONFIG_HEAD.index(
+                         '\\"127')],
+                     LOCALAGI_AGENT_NOT_FOUND_BODY):
+        assert fragment in description, (
+            f"le corps relevé sur la réplique est écrit dans le template — "
+            f"{fragment[:40]}")
+    for marker in ("7aa0c8f", "132 octets", "72 octets", "1783 octets",
+                   "11443 octets", "le port 8080", "port 3000"):
+        assert marker in description, (
+            f"ce qui a été relevé, et sur quels ports — {marker}")
+    impact = re.sub(r"\s+", " ", info["impact"])
+    for route in ("GET /api/agent/<nom>/config", "GET /settings/export/<nom>",
+                  '"api_key":"sk-replica-not-a-real-key"', '"api_key":""',
+                  "POST /api/agent/create", "POST /api/chat/:name"):
+        assert route in impact, f"l'impact relevé sur la réplique — {route}"
+    assert "n'ont pas été exercées" in impact, (
+        "l'impact dit où s'arrête ce qui a été exercé")
+    remediation = re.sub(r"\s+", " ", info["remediation"])
+    assert "LOCALAGI_API_KEYS" in remediation
+    assert "127.0.0.1" in remediation
+
+
+def test_localagi_matcher_rests_on_the_dashboard_not_on_the_status():
+    block = localagi_block()
+    matchers = block.get("matchers") or []
+    assert [m.get("type") for m in matchers] == ["dsl"], (
+        "aucun matcher de statut : sous LOCALAGI_API_KEYS l'anonyme reçoit "
+        "401, et GET / redirige vers /app pour tout le monde"
+    )
+    expressions = localagi_matcher().get("dsl") or []
+    assert len(expressions) == 1
+    assert not any("status_code" in e or "header" in e for e in expressions)
+    for key in ('\\"agentCount\\"', '\\"connectors\\"', '\\"statuses\\"'):
+        assert key in expressions[0], f"le matcher perd {key}"
+
+    for status, body, why in (
+        (200, LOCALAGI_AGENTS_BODY, "le pool relevé"),
+        (200, LOCALAGI_EMPTY_BODY, "le pool vide"),
+        (200, LOCALAGI_PAUSED_BODY, "un agent en pause"),
+        (200, LOCALAGI_ESCAPED_NAME_BODY, "un nom aux caractères échappés"),
+        (200, LOCALAGI_REINDENTED_BODY, "le corps réindenté"),
+        (200, LOCALAGI_REINDENTED_EMPTY_BODY, "le pool vide réindenté"),
+        (500, LOCALAGI_AGENTS_BODY, "un autre statut"),
+    ):
+        assert localagi_fires(status, body), (
+            f"le template ne reconnaît pas {why}")
+
+    for status, body, why in (
+        (401, LOCALAGI_LOGIN_PAGE_HEAD, "la page de connexion sous clé"),
+        (200, LOCALAGI_LOGIN_PAGE_HEAD, "la page de connexion en 200"),
+        (200, LOCALAGI_CONFIG_BODY, "la configuration d'un agent"),
+        (500, LOCALAGI_AGENT_NOT_FOUND_BODY, "un agent inconnu"),
+        (200, LOCALAGI_AGENT_ACTIVE_BODY, "l'état d'un agent"),
+        (404, LOCALAGI_NOT_FOUND_BODY, "une route absente"),
+        (302, "", "la redirection de / vers /app"),
+        (200, LOCALAGI_QUOTED_BODY, "le tableau de bord recopié sous une clé"),
+        (200, LOCALAGI_QUOTED_IN_HTML_BODY, "une page qui cite la réponse"),
+        (200, LOCALAGI_NO_CONNECTORS_BODY, "un tableau de bord sans connectors"),
+        (200, LOCALAGI_NO_STATUSES_BODY, "un tableau de bord sans statuses"),
+        (200, LOCALAGI_NO_AGENT_COUNT_BODY, "un tableau de bord sans agentCount"),
+        (200, LOCALAGI_STRING_COUNT_BODY, "un agentCount en chaîne"),
+        (200, LOCALAGI_LIST_STATUSES_BODY, "des statuses en tableau"),
+        (200, LOCALAGI_OBJECT_AGENTS_BODY, "des agents en objets"),
+        (200, LOCALAGI_SOURCE_ORDER_BODY, "les clés dans l'ordre du code"),
+        (200, "", "un corps vide"),
+    ):
+        assert not localagi_fires(status, body), (
+            f"le template conclut sur {why}")
+
+
+def test_localagi_and_the_other_agent_lists_of_the_pack_stay_apart():
+    """
+    Le pack lit d'autres listes d'agents — Mastra sur la même route
+    /api/agents, VoltAgent sur /agents — et le /system de LocalAI, de même
+    auteur : aucune ne s'ouvre sur actions puis agentCount.
+    """
+    for body, product in (
+            (MASTRA_AGENTS_BODY, "Mastra (/api/agents)"),
+            (VOLTAGENT_OPEN_BODY, "VoltAgent"),
+            (LOCALAI_SYSTEM_BODY, "LocalAI"),
+            (LOCALAI_IDLE_SYSTEM_BODY, "LocalAI au repos")):
+        assert not localagi_fires(200, body), (
+            f"le template lit le document de {product} comme celui de "
+            f"LocalAGI")
+
+
+def test_localagi_extractor_reports_the_agent_names():
+    extractors = localagi_block().get("extractors") or []
+    assert len(extractors) == 1
+    assert extractors[0].get("type") == "json"
+    assert extractors[0].get("json") == [".agents[]? | strings"], (
+        "les noms que /api/agent/<nom>/config prend dans son chemin ; « ? » "
+        "tient le pool vide, où agents vaut null"
+    )
+
+
+@pytest.mark.skipif(shutil.which("nuclei") is None, reason="nuclei absent")
+def test_localagi_matcher_compiles_and_fires_against_a_live_server():
+    """
+    `localagi_fires` rejoue le matcher en Python : seul un scan contre un vrai
+    serveur dit que le lexer de nuclei lit le motif pareil, que le moteur
+    n'émet qu'un GET sans en-tête d'authentification, et ce que l'extracteur
+    rend.
+    """
+    def scan(status, payload):
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                seen.append((self.command, self.path,
+                             self.headers.get("Authorization"),
+                             self.headers.get("x-api-key")))
+                if self.command == "GET" and self.path == LOCALAGI_AGENTS_ROUTE:
+                    self.reply(status, payload)
+                else:
+                    self.reply(404, LOCALAGI_NOT_FOUND_BODY)
+
+            # Toute autre méthode est consignée : le template n'en émet pas.
+            do_POST = do_PUT = do_DELETE = do_HEAD = do_OPTIONS = do_GET
+
+            def reply(self, code, body):
+                data = body.encode("utf-8")
+                self.send_response(code)
+                if body.startswith("{"):
+                    ctype = "application/json"
+                elif body.startswith("<"):
+                    ctype = "text/html; charset=utf-8"
+                else:
+                    ctype = "text/plain; charset=utf-8"
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(data)))
+                if code == 401:
+                    self.send_header("WWW-Authenticate", "Bearer")
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            r = subprocess.run(
+                ["nuclei", "-t", LOCALAGI_TEMPLATE,
+                 "-u", "http://127.0.0.1:%d" % server.server_port,
+                 "-duc", "-auth=false", "-jsonl", "-silent"],
+                capture_output=True, text=True, timeout=90,
+                stdin=subprocess.DEVNULL,
+            )
+        finally:
+            server.shutdown()
+        assert r.returncode == 0, r.stdout + r.stderr
+        lines = [json.loads(line) for line in r.stdout.splitlines()
+                 if line.strip()]
+        assert {item.get("template-id") for item in lines} <= {
+            "localagi-agents-exposed"}, r.stdout + r.stderr
+        return seen, [(item.get("matcher-name"),
+                       sorted(item.get("extracted-results") or []))
+                      for item in lines]
+
+    seen, hits = scan(200, LOCALAGI_AGENTS_BODY)
+    assert seen == [("GET", LOCALAGI_AGENTS_ROUTE, None, None)], (
+        f"un GET, sans en-tête Authorization ni x-api-key — {seen}")
+    assert hits == [("agents", ["researcher", "support-bot"])], hits
+
+    _, hits = scan(200, LOCALAGI_EMPTY_BODY)
+    assert hits == [("agents", [])], (
+        f"le pool vide déclenche, sans nom à extraire — {hits}")
+
+    _, hits = scan(200, LOCALAGI_ESCAPED_NAME_BODY)
+    assert hits == [("agents", ['say "hi" \\ bye'])], hits
+
+    _, hits = scan(200, LOCALAGI_REINDENTED_BODY)
+    assert [name for name, _ in hits] == ["agents"], hits
+
+    for status, payload in ((401, LOCALAGI_LOGIN_PAGE_HEAD),
+                            (200, LOCALAGI_QUOTED_BODY),
+                            (200, LOCALAGI_SOURCE_ORDER_BODY),
+                            (200, MASTRA_AGENTS_BODY),
+                            (404, LOCALAGI_NOT_FOUND_BODY)):
+        _, hits = scan(status, payload)
+        assert hits == [], (status, payload[:120], hits)

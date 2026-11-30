@@ -29,7 +29,7 @@ est ouvert.
 amont.
 
 <!-- couverture -->
-166 templates, 163 produits.
+167 templates, 164 produits.
 
 | Produit | Template | Sévérité |
 | --- | --- | --- |
@@ -119,6 +119,7 @@ amont.
 | llama.cpp | [`llamacpp-server-exposed`](templates/exposure/llamacpp-server-exposed.yaml) | high |
 | lm-studio | [`lmstudio-server-exposed`](templates/exposure/lmstudio-server-exposed.yaml) | medium |
 | lmdeploy | [`lmdeploy-unauthenticated-api`](templates/exposure/lmdeploy-unauthenticated-api.yaml) | high |
+| localagi | [`localagi-agents-exposed`](templates/exposure/localagi-agents-exposed.yaml) | high |
 | localai | [`localai-unauthenticated-api`](templates/exposure/localai-unauthenticated-api.yaml) | high |
 | marker | [`marker-server-exposed`](templates/exposure/marker-server-exposed.yaml) | medium |
 | marqo | [`marqo-unauthenticated`](templates/exposure/marqo-unauthenticated.yaml) | high |
