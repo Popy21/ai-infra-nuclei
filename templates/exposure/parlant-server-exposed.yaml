@@ -1,0 +1,152 @@
+id: parlant-server-exposed
+
+info:
+  name: Parlant - Development Authorization Policy Exposed (Health Snapshot, API Schema)
+  author: popy21
+  severity: high
+  description: |
+    Parlant (emcie-co/parlant) est un framework d'agents conversationnels
+    orientés client. Son serveur est une application FastAPI —
+    src/parlant/api/app.py : FastAPI(title="Parlant API",
+    description="API documentation for the Parlant server.",
+    version=VERSION) — qui écoute par défaut sur toutes les interfaces
+    (src/parlant/bin/server.py : DEFAULT_HOST = "0.0.0.0", DEFAULT_PORT =
+    8800 ; le Server du SDK prend les mêmes valeurs).
+    La politique d'autorisation dépend de PARLANT_ENV, et la politique
+    ouverte est le défaut. src/parlant/core/environment.py :
+    ENVIRONMENT_ENV_VAR = "PARLANT_ENV", « The configured environment,
+    defaulting to development. » — toute valeur inconnue y retombe.
+    setup_container ne pose la politique de production que si
+    resolve_environment() is Environment.PRODUCTION ; sinon, test compris,
+    c'est DevelopmentAuthorizationPolicy, dont check_permission rend True
+    (« In development, we allow all actions »), comme check_rate_limit et
+    check_websocket_permission. La politique de production
+    (CompositeAuthorizationPolicy, DefaultPermissionGate) ne laisse à
+    l'anonyme que CREATE_GUEST_SESSION et READ_AGENT, et
+    PARLANT_ENV=production refuse de démarrer sans PARLANT_ADMIN_API_KEY.
+    Deux lectures, exigées ensemble. GET /healthz : le handler demande
+    check_permission(request, Operation.READ_HEALTH_REPORT) ; un appelant
+    refusé ne reçoit que {"status": snapshot["status"]}, un appelant
+    autorisé health_reporter.admin_snapshot() — instance_id, status, checks
+    (src/parlant/core/health/reporter.py, OverallHealth : healthy, degraded,
+    unhealthy), puis la clé pricing que server.py enregistre par
+    register_admin_detail, puis diagnostic_reports quand les rapports de
+    diagnostic sont actifs. GET /openapi.json, que _is_api_docs_path range
+    avec /docs et /redoc sous Operation.ACCESS_API_DOCS, rend le schéma titré
+    « Parlant API ». Les clés instance_id et checks, rendues à un appelant
+    sans en-tête, disent à elles seules que la politique permet
+    READ_HEALTH_REPORT à l'anonyme — ce que ne fait pas celle de production,
+    à une politique maison près (le SDK accepte auth=AuthorizationPolicy) ;
+    le schéma nomme le produit.
+    Relevé sur une réplique — parlant 4.0.9 de PyPI sous Python 3.12, lancé
+    par parlant.sdk.Server(host="127.0.0.1", hot_reload=False), magasins de
+    sessions et de clients transient, un agent créé par create_agent, clé
+    OpenRouter factice. Sans aucun en-tête, PARLANT_ENV absent, GET /healthz
+    rend 200, application/json, 1630 octets, qui s'ouvrent sur
+    {"instance_id":"2ZgHryUl75","status":"healthy","checks":{"nlp":{"status":"healthy","sample_count":0,
+    — les quatre entrées de checks sont nlp, engine, event_loop et tunnel,
+    chacune ouverte sur sa clé status (reporter.py : {"status":
+    rendered.status.value, **rendered.body}) —, puis "pricing" et
+    "diagnostic_reports". Après un tour du moteur en échec, le même document
+    s'ouvre sur {"instance_id":"0e2ZeMUapx","status":"unhealthy","checks":{
+    et l'entrée engine porte "recent_errors":{"Exception":1}. GET
+    /openapi.json rend 200, 60251 octets, qui s'ouvrent sur
+    {"openapi":"3.1.0","info":{"title":"Parlant API","description":"API documentation for the Parlant server.","version":"4.0.9"},"paths":{"/healthz":
+    ; GET /agents rend [{"id":"support-bot","name":"Support Bot"}].
+    Contrôles négatifs sur la même réplique, PARLANT_ENV=production et
+    PARLANT_ADMIN_API_KEY posés : l'anonyme reçoit {"status":"healthy"} sur
+    /healthz, toujours en 200, et 403 {"detail":"Forbidden"} sur
+    /openapi.json, /docs, /agents, /sessions et /customers ; GET
+    /agents/{agent_id} lui reste ouvert (READ_AGENT). Sous la clé
+    d'administration, /healthz et /openapi.json rendent les documents
+    complets : le constat tient à l'absence d'en-tête. Les versions
+    antérieures à la 4.0.9 n'ont pas été lancées.
+  impact: |
+    Sous la politique de développement, toute l'API REST de l'agent est
+    ouverte à un anonyme. Sur la réplique 4.0.9, sans aucun en-tête : GET
+    /sessions liste toutes les conversations (agent_id, customer_id,
+    dates) ; GET /sessions/{session_id}/events en rend les messages, dont
+    celui du client tel qu'il l'a écrit ; GET /customers liste les clients ;
+    GET /debug/reports/{trace_id}, dont /healthz publie lui-même les liens et
+    les session_id, rend une archive ZIP de diagnostic qui contient
+    traceback.txt. POST /sessions puis POST /sessions/{session_id}/events ont
+    créé une session et y ont posté un message client, ce qui déclenche un
+    tour du moteur — un appel au fournisseur de modèles, aux frais de
+    l'opérateur. /healthz révèle en outre les modèles configurés (clé
+    pricing) et les taux d'erreur. Les agents se configurent dans le code :
+    POST /agents rend 405. Les autres routes d'écriture (clients, groupes,
+    modification et suppression de sessions et d'événements) n'ont pas été
+    exercées.
+  remediation: |
+    Démarrer le serveur avec PARLANT_ENV=production et une
+    PARLANT_ADMIN_API_KEY forte (voire PARLANT_CUSTOMER_JWT_SECRET ou
+    PARLANT_CUSTOMER_JWKS_URL pour authentifier les clients), ou passer
+    auth=AuthConfig(...) au Server du SDK ; ne jamais laisser PARLANT_ENV
+    absent, à development, à test ou à une valeur mal orthographiée sur un
+    serveur joignable. Lier le serveur à 127.0.0.1 (host=) ou ne publier le
+    port 8800 que derrière un reverse proxy authentifiant. Une instance
+    restée ouverte a pu être lue et écrite par un anonyme : relire les
+    sessions, leurs événements et les rapports de diagnostic. Vérifier depuis
+    l'extérieur que GET /healthz ne rend que {"status":...} et que GET
+    /openapi.json rend 403.
+  reference:
+    - https://github.com/emcie-co/parlant
+    - https://github.com/emcie-co/parlant/blob/develop/src/parlant/api/app.py
+    - https://github.com/emcie-co/parlant/blob/develop/src/parlant/api/authorization.py
+    - https://github.com/emcie-co/parlant/blob/develop/src/parlant/bin/server.py
+    - https://github.com/emcie-co/parlant/blob/develop/src/parlant/core/environment.py
+    - https://github.com/emcie-co/parlant/blob/develop/src/parlant/core/health/reporter.py
+    - https://github.com/emcie-co/parlant/blob/develop/src/parlant/api/health.py
+    - https://pypi.org/project/parlant/
+  metadata:
+    max-request: 2
+    vendor: emcie-co
+    product: parlant
+  tags: ai,llm,agent,parlant,exposure,unauth,misconfig
+
+http:
+  # Deux lectures, toutes deux en GET : /healthz ne fait que rendre
+  # l'instantané mis en cache par le HealthReporter, /openapi.json le schéma
+  # que FastAPI génère.
+  #
+  # Rien d'autre n'est touché : POST /sessions crée une conversation et POST
+  # /sessions/{session_id}/events y poste un message qui fait tourner le
+  # moteur — un appel facturé au fournisseur de modèles. GET /agents n'est pas
+  # lu non plus : sa forme [{"id":...,"name":...}] n'appartient à personne.
+  - method: GET
+    path:
+      - "{{BaseURL}}/healthz"
+      - "{{BaseURL}}/openapi.json"
+
+    # req-condition range les deux réponses dans body_1 et body_2 : c'est leur
+    # conjonction qui fait le constat.
+    req-condition: true
+
+    matchers:
+      - type: dsl
+        condition: and
+        dsl:
+          # L'instantané complet : instance_id, status et checks, dans l'ordre
+          # où snapshot() les pose, le statut tiré d'OverallHealth, et la
+          # première entrée de checks ouverte sur sa clé status. L'appelant
+          # refusé n'a que {"status":...} : instance_id et checks sont le
+          # constat. Le statut HTTP n'est pas lu — /healthz rend 200 à tous.
+          # La forme de l'identifiant n'est pas lue, ni les noms des vues.
+          # L'ancrage écarte le document recopié sous une clé par une
+          # supervision.
+          - 'regex("^\\{\\s*\"instance_id\"\\s*:\\s*\"[^\"]+\"\\s*,\\s*\"status\"\\s*:\\s*\"(?:healthy|degraded|unhealthy)\"\\s*,\\s*\"checks\"\\s*:\\s*\\{\\s*\"[^\"]+\"\\s*:\\s*\\{\\s*\"status\"\\s*:\\s*\"", trim_space(body_1))'
+
+          # Le schéma de create_api_app : openapi, puis info, dont le modèle
+          # écrit title, description et version dans cet ordre. Le titre et
+          # la description sont deux littéraux du code ; sous la politique de
+          # production, la route rend 403 {"detail":"Forbidden"}.
+          - 'regex("^\\{\\s*\"openapi\"\\s*:\\s*\"3\\.[0-9]+\\.[0-9]+\"\\s*,\\s*\"info\"\\s*:\\s*\\{\\s*\"title\"\\s*:\\s*\"Parlant API\"\\s*,\\s*\"description\"\\s*:\\s*\"API documentation for the Parlant server\\.\"", trim_space(body_2))'
+
+    extractors:
+      # La version servie. Un seul extracteur, borné à body_2 : sous
+      # req-condition le moteur évalue les extracteurs contre chaque réponse.
+      - type: json
+        part: body_2
+        name: version
+        json:
+          - '.info.version'

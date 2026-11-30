@@ -58071,3 +58071,566 @@ def test_gravitino_matcher_compiles_and_fires_against_a_live_server():
              (200, GRAVITINO_LOGIN_PAGE_BODY))):
         _, hits, _ = scan(metalakes, version_response)
         assert hits == 0, (metalakes[1][:120], version_response[1][:120])
+
+
+# --------------------------------------------------------------------------
+# Parlant (emcie-co/parlant) : framework d'agents conversationnels orientés
+# client, servi par une application FastAPI sur 0.0.0.0:8800. Sans
+# PARLANT_ENV=production, le serveur pose DevelopmentAuthorizationPolicy, dont
+# check_permission rend True à n'importe qui.
+#
+# Ce que cette section amarre, et qui ne se devine pas :
+#
+#   - les corps relevés sont ceux de parlant 4.0.9 (PyPI) lancé sous Python
+#     3.12 par parlant.sdk.Server(host="127.0.0.1", hot_reload=False),
+#     magasins transient, un agent créé par create_agent, clé OpenRouter
+#     factice ;
+#   - /healthz rend 200 à tous : l'appelant refusé reçoit {"status":...},
+#     l'appelant autorisé l'instantané complet — instance_id, status, checks,
+#     puis pricing et diagnostic_reports. Le statut HTTP ne dit donc rien ;
+#   - Starlette sérialise en compact, dans l'ordre d'insertion : instance_id,
+#     status, checks, et chaque entrée de checks s'ouvre sur status ;
+#   - /openapi.json rend un schéma de 60251 octets (sha256 05e814d24d3ce111…)
+#     dont info s'ouvre sur title « Parlant API » puis la description du
+#     code ; sous la politique de production, 403 {"detail":"Forbidden"} ;
+#   - sous la clé d'administration, la politique de production rend les mêmes
+#     documents complets : le constat tient à l'absence d'en-tête.
+
+PARLANT_TEMPLATE = os.path.join(TEMPLATES_DIR, "exposure",
+                                "parlant-server-exposed.yaml")
+
+PARLANT_HEALTHZ_ROUTE = "/healthz"
+PARLANT_OPENAPI_ROUTE = "/openapi.json"
+
+# Verbatim, réplique : GET /healthz sans en-tête, PARLANT_ENV absent — un
+# serveur redémarré dont le PARLANT_HOME garde le rapport de diagnostic d'un
+# tour précédent. 1630 octets.
+PARLANT_HEALTHY_BODY = (
+    '{"instance_id":"2ZgHryUl75","status":"healthy","checks":{"nlp":{"status"'
+    ':"healthy","sample_count":0,"routes":{},"requests_per_minute":{"1m":0.0,'
+    '"5m":0.0,"1h":0.0,"1d":0.0},"tokens_per_minute":{"1m":0.0,"5m":0.0,"1h":'
+    '0.0,"1d":0.0}},"engine":{"status":"healthy","sample_count":0,"success_ra'
+    'te":1.0,"p50_latency_ms":0.0,"p95_latency_ms":0.0,"p50_ttfm_ms":0.0,"p95'
+    '_ttfm_ms":0.0,"recent_errors":{},"reasons":[],"turns_per_minute":{"1m":0'
+    '.0,"5m":0.0,"1h":0.0,"1d":0.0}},"event_loop":{"status":"healthy","latenc'
+    'y_ms":0.15,"lag_share":0.0},"tunnel":{"status":"healthy","state":"off"}}'
+    ',"pricing":{"price_table":false,"currency":null,"models":[{"key":"openro'
+    'uter:anthropic/claude-haiku-5.5","price":"provider_reported","source":"c'
+    'onfigured"},{"key":"openrouter:anthropic/claude-sonnet-5.5","price":"pro'
+    'vider_reported","source":"configured"},{"key":"openrouter:openai/gpt-5.6'
+    '-terra","price":"provider_reported","source":"configured"},{"key":"openr'
+    'outer:openai/gpt-6.1-terra","price":"provider_reported","source":"config'
+    'ured"},{"key":"openrouter:openai/gpt-oss-120b:nitro","price":"provider_r'
+    'eported","source":"configured"},{"key":"openrouter:openai/gpt-oss-20b:ni'
+    'tro","price":"provider_reported","source":"configured"},{"key":"openrout'
+    'er:openai/text-embedding-3-small","price":"provider_reported","source":"'
+    'configured"},{"key":"openrouter:~typesafe/jev-latest","price":"provider_'
+    'reported","source":"configured"}]},"diagnostic_reports":[{"trace_id":"f1'
+    '938974199943e2994f0d798c477f01","session_id":"T76gzX0kUp","outcome":"err'
+    'or","created_utc":"2026-11-30T08:10:56.431939+00:00","report_uri":"/debu'
+    'g/reports/f1938974199943e2994f0d798c477f01"}]}')
+
+# Verbatim, réplique : le même serveur juste après un tour du moteur en échec
+# (la clé OpenRouter est factice) — le premier /healthz de l'instance, le
+# HealthReporter mettant l'instantané en cache cinq minutes. 1796 octets.
+PARLANT_UNHEALTHY_BODY = (
+    '{"instance_id":"0e2ZeMUapx","status":"unhealthy","checks":{"nlp":{"statu'
+    's":"healthy","sample_count":0,"routes":{},"requests_per_minute":{"1m":0.'
+    '0,"5m":0.0,"1h":0.0,"1d":0.0},"tokens_per_minute":{"1m":0.0,"5m":0.0,"1h'
+    '":0.0,"1d":0.0}},"engine":{"status":"unhealthy","sample_count":1,"succes'
+    's_rate":0.0,"p50_latency_ms":1992.26,"p95_latency_ms":1992.26,"p50_ttfm_'
+    'ms":0.0,"p95_ttfm_ms":0.0,"recent_errors":{"Exception":1},"reasons":[{"c'
+    'ode":"low_success_rate","metric":"success_rate","severity":"unhealthy","'
+    'observed_value":0.0,"threshold":0.8,"comparison":"lt"}],"turns_per_minut'
+    'e":{"1m":1.0,"5m":0.2,"1h":0.0167,"1d":0.0007}},"event_loop":{"status":"'
+    'healthy","latency_ms":1060.34,"lag_share":0.0035},"tunnel":{"status":"he'
+    'althy","state":"off"}},"pricing":{"price_table":false,"currency":null,"m'
+    'odels":[{"key":"openrouter:anthropic/claude-haiku-5.5","price":"provider'
+    '_reported","source":"configured"},{"key":"openrouter:anthropic/claude-so'
+    'nnet-5.5","price":"provider_reported","source":"configured"},{"key":"ope'
+    'nrouter:openai/gpt-5.6-terra","price":"provider_reported","source":"conf'
+    'igured"},{"key":"openrouter:openai/gpt-6.1-terra","price":"provider_repo'
+    'rted","source":"configured"},{"key":"openrouter:openai/gpt-oss-120b:nitr'
+    'o","price":"provider_reported","source":"configured"},{"key":"openrouter'
+    ':openai/gpt-oss-20b:nitro","price":"provider_reported","source":"configu'
+    'red"},{"key":"openrouter:openai/text-embedding-3-small","price":"provide'
+    'r_reported","source":"configured"},{"key":"openrouter:~typesafe/jev-late'
+    'st","price":"provider_reported","source":"configured"}]},"diagnostic_rep'
+    'orts":[{"trace_id":"f1938974199943e2994f0d798c477f01","session_id":"T76g'
+    'zX0kUp","outcome":"error","created_utc":"2026-11-30T08:10:56.431939+00:0'
+    '0","report_uri":"/debug/reports/f1938974199943e2994f0d798c477f01"}]}')
+
+# Verbatim, réplique : le début de GET /openapi.json, jusqu'à la route
+# /healthz incluse ; la suite (13 autres routes, puis components) n'est pas
+# recopiée. Le document est fermé ici après /healthz.
+PARLANT_OPENAPI_HEAD = (
+    '{"openapi":"3.1.0","info":{"title":"Parlant API","description":"API docu'
+    'mentation for the Parlant server.","version":"4.0.9"},"paths":{"/healthz'
+    '":{"get":{"summary":"Health Check","operationId":"health_check_healthz_g'
+    'et","responses":{"200":{"description":"Successful Response","content":{"'
+    'application/json":{"schema":{"additionalProperties":true,"type":"object"'
+    ',"title":"Response Health Check Healthz Get"}}}}}}},')
+PARLANT_OPENAPI_BODY = PARLANT_OPENAPI_HEAD[:-1] + "}}"
+
+# Verbatim, réplique : PARLANT_ENV=production et PARLANT_ADMIN_API_KEY posés,
+# sans en-tête — /healthz en 200, /openapi.json, /docs, /agents, /sessions et
+# /customers en 403. Puis, sous la politique de développement, une route que
+# FastAPI ne monte pas et GET /agents.
+PARLANT_DENIED_HEALTH_BODY = '{"status":"healthy"}'
+PARLANT_FORBIDDEN_BODY = '{"detail":"Forbidden"}'
+PARLANT_NOT_FOUND_BODY = '{"detail":"Not Found"}'
+PARLANT_AGENTS_BODY = '[{"id":"support-bot","name":"Support Bot"}]'
+
+
+def parlant_compact(document):
+    return json.dumps(document, separators=(",", ":"), ensure_ascii=False)
+
+
+def parlant_snapshot(base=PARLANT_HEALTHY_BODY, drop=(), **changes):
+    """
+    L'instantané relevé, une clé changée ou retirée. Le test des fixtures
+    vérifie que la sérialisation compacte rend, octet pour octet, les corps
+    relevés — c'est ce qui autorise à composer avec elle ceux que la réplique
+    n'a pas rendus.
+    """
+    document = json.loads(base)
+    for key in drop:
+        del document[key]
+    document.update(changes)
+    return parlant_compact(document)
+
+
+def parlant_openapi(**info):
+    document = json.loads(PARLANT_OPENAPI_BODY)
+    document["info"].update(info)
+    return parlant_compact(document)
+
+
+# Composé : un statut dégradé ; l'instantané sans diagnostic_reports
+# (PARLANT_HEALTHZ_REPORT_LINKS=0, ou rapports de diagnostic inactifs) ni
+# pricing (un admin detail en échec est omis, admin_snapshot).
+PARLANT_DEGRADED_BODY = parlant_snapshot(status="degraded")
+PARLANT_BARE_SNAPSHOT_BODY = parlant_snapshot(
+    drop=("pricing", "diagnostic_reports"))
+# Composé : la vue tunnel d'un projet géré, branchée — son corps porte sa
+# propre clé status, qui remplace la valeur d'OverallHealth en gardant la
+# place de la clé (reporter.py : {"status": ..., **rendered.body}).
+PARLANT_TUNNEL_FIRST_BODY = parlant_snapshot(checks={
+    "tunnel": {"status": "connected", "state": "on",
+               "connected_for_seconds": 812},
+    "nlp": json.loads(PARLANT_HEALTHY_BODY)["checks"]["nlp"]})
+# Composé : une autre version, et un FastAPI qui écrirait OpenAPI 3.0.
+PARLANT_NEXT_OPENAPI_BODY = parlant_openapi(version="4.1.0")
+PARLANT_OPENAPI_30_BODY = PARLANT_OPENAPI_BODY.replace(
+    '"openapi":"3.1.0"', '"openapi":"3.0.2"', 1)
+
+# Les corps relevés réindentés par un intermédiaire.
+PARLANT_REINDENTED_BODY = json.dumps(json.loads(PARLANT_HEALTHY_BODY), indent=2)
+PARLANT_REINDENTED_OPENAPI_BODY = json.dumps(
+    json.loads(PARLANT_OPENAPI_BODY), indent=2)
+
+# L'instantané et le schéma recopiés sous une clé par une supervision.
+PARLANT_QUOTED_BODY = '{"parlant":%s,"checked_at":0}' % PARLANT_HEALTHY_BODY
+PARLANT_QUOTED_OPENAPI_BODY = (
+    '{"parlant":%s,"checked_at":0}' % PARLANT_OPENAPI_BODY)
+
+# Un instantané amputé, réordonné ou d'un autre vocabulaire de statut.
+PARLANT_NO_INSTANCE_BODY = parlant_snapshot(drop=("instance_id",))
+PARLANT_NO_CHECKS_BODY = '{"instance_id":"2ZgHryUl75","status":"healthy"}'
+PARLANT_EMPTY_CHECKS_BODY = parlant_snapshot(checks={})
+PARLANT_LIST_CHECKS_BODY = parlant_snapshot(
+    checks=[{"name": "nlp", "status": "healthy"}])
+PARLANT_UNKEYED_CHECK_BODY = parlant_snapshot(
+    checks={"nlp": {"sample_count": 0, "status": "healthy"}})
+PARLANT_OK_STATUS_BODY = parlant_snapshot(status="ok")
+PARLANT_REORDERED_BODY = (
+    '{"status":"healthy","instance_id":"2ZgHryUl75","checks":{"nlp":{"status"'
+    ':"healthy"}}}')
+
+# Un schéma au titre de Parlant mais à une autre description, au titre seul,
+# ou dont info s'ouvre sur une autre clé ; une page qui cite le schéma.
+PARLANT_OTHER_DESCRIPTION_OPENAPI_BODY = parlant_openapi(
+    description="Customer support gateway.")
+PARLANT_TITLE_ONLY_OPENAPI_BODY = (
+    '{"openapi":"3.1.0","info":{"title":"Parlant API","version":"4.0.9"},"pat'
+    'hs":{}}')
+PARLANT_REORDERED_OPENAPI_BODY = (
+    '{"openapi":"3.1.0","info":{"version":"4.0.9","title":"Parlant API","desc'
+    'ription":"API documentation for the Parlant server."},"paths":{}}')
+PARLANT_QUOTED_IN_HTML_BODY = (
+    "<html><body><pre>%s</pre></body></html>" % PARLANT_OPENAPI_BODY)
+PARLANT_LOGIN_PAGE_BODY = (
+    "<html><head><title>Sign in</title></head><body></body></html>")
+
+
+def parlant_block():
+    doc = load(PARLANT_TEMPLATE)
+    blocks = [b for b in (doc.get("http") or [])
+              if "{{BaseURL}}%s" % PARLANT_HEALTHZ_ROUTE
+              in (b.get("path") or [])]
+    assert blocks, "le template n'interroge pas GET /healthz"
+    return blocks[0]
+
+
+def parlant_fires(healthz=(200, PARLANT_HEALTHY_BODY),
+                  openapi=(200, PARLANT_OPENAPI_BODY)):
+    scenario = {PARLANT_HEALTHZ_ROUTE: healthz,
+                PARLANT_OPENAPI_ROUTE: openapi}
+    block = parlant_block()
+    matchers = block.get("matchers") or []
+    assert matchers, "bloc sans matcher"
+    responses = []
+    for target in block.get("path") or []:
+        route = target.replace("{{BaseURL}}", "")
+        assert route in scenario, (
+            f"le template interroge un chemin non prévu : {route}")
+        responses.append(scenario[route])
+    return all(dsl_matcher_hits(m, responses) for m in matchers
+               if m.get("type") == "dsl")
+
+
+def test_parlant_fixtures_hold_the_bodies_read_on_the_replica():
+    assert len(PARLANT_HEALTHY_BODY.encode("utf-8")) == 1630, (
+        "le Content-Length relevé")
+    assert len(PARLANT_UNHEALTHY_BODY.encode("utf-8")) == 1796
+    for body in (PARLANT_HEALTHY_BODY, PARLANT_UNHEALTHY_BODY):
+        assert parlant_snapshot(base=body) == body, (
+            "la sérialisation compacte ne rend plus le corps relevé : les "
+            "corps composés ne diraient plus rien du serveur réel"
+        )
+        document = json.loads(body)
+        assert list(document) == [
+            "instance_id", "status", "checks", "pricing",
+            "diagnostic_reports"], "l'ordre de snapshot() puis des ajouts"
+        assert list(document["checks"]) == [
+            "nlp", "engine", "event_loop", "tunnel"], (
+            "l'ordre d'enregistrement des vues dans configure_healthz")
+        for name, entry in document["checks"].items():
+            assert list(entry)[0] == "status", (
+                f"l'entrée {name} s'ouvre sur sa clé status")
+        assert len(document["instance_id"]) == 10, "nanoid, size=10"
+    assert json.loads(PARLANT_HEALTHY_BODY)["status"] == "healthy"
+    unhealthy = json.loads(PARLANT_UNHEALTHY_BODY)
+    assert unhealthy["status"] == "unhealthy"
+    assert unhealthy["checks"]["engine"]["recent_errors"] == {"Exception": 1}
+
+    assert len(PARLANT_OPENAPI_HEAD.encode("utf-8")) == 412
+    openapi = json.loads(PARLANT_OPENAPI_BODY)
+    assert list(openapi) == ["openapi", "info", "paths"]
+    assert openapi["info"] == {
+        "title": "Parlant API",
+        "description": "API documentation for the Parlant server.",
+        "version": "4.0.9"}
+    assert list(openapi["paths"]) == [PARLANT_HEALTHZ_ROUTE]
+    assert parlant_compact(openapi) == PARLANT_OPENAPI_BODY
+
+    assert json.loads(PARLANT_DENIED_HEALTH_BODY) == {"status": "healthy"}, (
+        "l'appelant refusé n'a que le statut")
+    assert json.loads(PARLANT_AGENTS_BODY) == [
+        {"id": "support-bot", "name": "Support Bot"}], "AgentDTO : id et name"
+
+
+def test_parlant_probe_only_reads_the_two_routes():
+    doc = load(PARLANT_TEMPLATE)
+    assert request_routes(doc) == {
+        ("GET", PARLANT_HEALTHZ_ROUTE),
+        ("GET", PARLANT_OPENAPI_ROUTE),
+    }, (
+        "le template ne lit que /healthz et /openapi.json : POST /sessions "
+        "crée une conversation, POST .../events fait tourner le moteur, et "
+        "GET /agents n'a pas de forme propre"
+    )
+    assert len(doc["http"]) == 1
+    block = parlant_block()
+    assert [p.replace("{{BaseURL}}", "") for p in block.get("path") or []] == [
+        PARLANT_HEALTHZ_ROUTE, PARLANT_OPENAPI_ROUTE], (
+        "l'ordre des chemins donne son numéro à chaque body_N"
+    )
+    assert str(block.get("method", "GET")).upper() == "GET"
+    assert not block.get("body") and not block.get("raw"), (
+        "aucune requête ne porte de corps"
+    )
+    assert not block.get("headers"), (
+        "aucun en-tête : sous la clé d'administration, la politique de "
+        "production rend les mêmes documents complets"
+    )
+    for target in block.get("path") or []:
+        assert "?" not in target, "aucun paramètre de requête"
+    assert block.get("req-condition") is True, (
+        "sans req-condition, body_1 et body_2 n'existent pas"
+    )
+    info = doc["info"]
+    meta = info.get("metadata") or {}
+    assert meta.get("max-request") == 2
+    assert meta.get("vendor") == "emcie-co"
+    assert meta.get("product") == "parlant"
+    assert info["severity"] == "high"
+
+    description = re.sub(r"\s+", " ", info["description"])
+    for quote in (
+            'FastAPI(title="Parlant API", '
+            'description="API documentation for the Parlant server.", '
+            'version=VERSION)',
+            'DEFAULT_HOST = "0.0.0.0"',
+            "DEFAULT_PORT = 8800",
+            'ENVIRONMENT_ENV_VAR = "PARLANT_ENV"',
+            "The configured environment, defaulting to development.",
+            "resolve_environment() is Environment.PRODUCTION",
+            "In development, we allow all actions",
+            "CREATE_GUEST_SESSION et READ_AGENT",
+            "PARLANT_ADMIN_API_KEY",
+            "check_permission(request, Operation.READ_HEALTH_REPORT)",
+            '{"status": snapshot["status"]}',
+            "Operation.ACCESS_API_DOCS"):
+        assert quote in description, (
+            f"ce qui fonde le défaut est relevé à la source — {quote}")
+    for fragment in (
+            PARLANT_HEALTHY_BODY[:PARLANT_HEALTHY_BODY.index('"routes"')],
+            PARLANT_UNHEALTHY_BODY[:PARLANT_UNHEALTHY_BODY.index('"nlp"')],
+            PARLANT_OPENAPI_HEAD[:PARLANT_OPENAPI_HEAD.index('{"get"')],
+            PARLANT_AGENTS_BODY, PARLANT_DENIED_HEALTH_BODY,
+            PARLANT_FORBIDDEN_BODY):
+        assert fragment in description, (
+            f"le corps relevé sur la réplique est écrit dans le template — "
+            f"{fragment[:40]}")
+    for marker in ("parlant 4.0.9", "1630 octets", "60251 octets",
+                   "à une politique maison près",
+                   "n'ont pas été lancées"):
+        assert marker in description, (
+            f"ce qui a été relevé, et ce qui ne l'a pas été — {marker}")
+    impact = re.sub(r"\s+", " ", info["impact"])
+    for route in ("GET /sessions", "GET /sessions/{session_id}/events",
+                  "GET /customers", "GET /debug/reports/{trace_id}",
+                  "POST /sessions"):
+        assert route in impact, f"l'impact relevé sur la réplique — {route}"
+    assert "n'ont pas été exercées" in impact, (
+        "l'impact dit où s'arrête ce qui a été exercé")
+    remediation = re.sub(r"\s+", " ", info["remediation"])
+    assert "PARLANT_ENV=production" in remediation
+    assert "PARLANT_ADMIN_API_KEY" in remediation
+
+
+def test_parlant_matcher_rests_on_both_documents_not_on_status():
+    matchers = parlant_block().get("matchers") or []
+    assert [m.get("type") for m in matchers] == ["dsl"], (
+        "aucun matcher de statut ni de mot : sous req-condition, seul le DSL "
+        "lie les deux réponses"
+    )
+    assert matchers[0].get("condition") == "and"
+    expressions = matchers[0].get("dsl") or []
+    assert len(expressions) == 2
+    assert not any("status_code" in e for e in expressions), (
+        "le statut n'est pas lu : /healthz rend 200 à l'appelant refusé"
+    )
+    assert not any("content_type" in e or "header" in e for e in expressions)
+    healthz, openapi = expressions
+    assert "body_1" in healthz and "body_2" not in healthz
+    assert "body_2" in openapi and "body_1" not in openapi
+    for key in ('\\"instance_id\\"', '\\"checks\\"',
+                "(?:healthy|degraded|unhealthy)"):
+        assert key in healthz, f"le matcher de /healthz perd {key}"
+    for key in ('\\"openapi\\"', '\\"Parlant API\\"',
+                "API documentation for the Parlant server"):
+        assert key in openapi, f"le matcher du schéma perd {key}"
+
+    schema = (200, PARLANT_OPENAPI_BODY)
+    for healthz_body, openapi_body, why in (
+        (PARLANT_HEALTHY_BODY, PARLANT_OPENAPI_BODY,
+         "l'instance saine relevée"),
+        (PARLANT_UNHEALTHY_BODY, PARLANT_OPENAPI_BODY,
+         "l'instance après un tour en échec"),
+        (PARLANT_DEGRADED_BODY, PARLANT_OPENAPI_BODY, "un statut dégradé"),
+        (PARLANT_BARE_SNAPSHOT_BODY, PARLANT_OPENAPI_BODY,
+         "l'instantané sans pricing ni diagnostic_reports"),
+        (PARLANT_TUNNEL_FIRST_BODY, PARLANT_OPENAPI_BODY,
+         "une première entrée dont le status n'est pas d'OverallHealth"),
+        (PARLANT_REINDENTED_BODY, PARLANT_REINDENTED_OPENAPI_BODY,
+         "les corps réindentés"),
+        (PARLANT_HEALTHY_BODY, PARLANT_NEXT_OPENAPI_BODY,
+         "une autre version"),
+        (PARLANT_HEALTHY_BODY, PARLANT_OPENAPI_30_BODY, "un schéma OpenAPI 3.0"),
+    ):
+        assert parlant_fires((200, healthz_body), (200, openapi_body)), (
+            f"le template ne reconnaît pas {why}")
+    assert parlant_fires((503, PARLANT_HEALTHY_BODY),
+                         (503, PARLANT_OPENAPI_BODY)), (
+        "le statut ne décide de rien : seuls les corps sont lus")
+
+    for healthz_response, openapi_response, why in (
+        ((200, PARLANT_DENIED_HEALTH_BODY), (403, PARLANT_FORBIDDEN_BODY),
+         "l'instance sous PARLANT_ENV=production"),
+        ((200, PARLANT_DENIED_HEALTH_BODY), schema,
+         "une politique qui ouvre le schéma mais pas l'instantané"),
+        ((200, PARLANT_HEALTHY_BODY), (403, PARLANT_FORBIDDEN_BODY),
+         "l'instantané sans le schéma qui nomme le produit"),
+        ((200, PARLANT_HEALTHY_BODY), (404, PARLANT_NOT_FOUND_BODY),
+         "l'instantané sans /openapi.json"),
+        ((200, PARLANT_NO_INSTANCE_BODY), schema, "un instantané sans instance_id"),
+        ((200, PARLANT_NO_CHECKS_BODY), schema, "un instantané sans checks"),
+        ((200, PARLANT_EMPTY_CHECKS_BODY), schema, "des checks vides"),
+        ((200, PARLANT_LIST_CHECKS_BODY), schema, "des checks en tableau"),
+        ((200, PARLANT_UNKEYED_CHECK_BODY), schema,
+         "une entrée de checks qui ne s'ouvre pas sur status"),
+        ((200, PARLANT_OK_STATUS_BODY), schema,
+         "un statut hors d'OverallHealth"),
+        ((200, PARLANT_REORDERED_BODY), schema, "les clés dans un autre ordre"),
+        ((200, PARLANT_QUOTED_BODY), schema, "l'instantané recopié sous une clé"),
+        ((200, PARLANT_AGENTS_BODY), schema, "la liste des agents"),
+        ((200, PARLANT_HEALTHY_BODY),
+         (200, PARLANT_OTHER_DESCRIPTION_OPENAPI_BODY),
+         "un schéma titré Parlant API à une autre description"),
+        ((200, PARLANT_HEALTHY_BODY), (200, PARLANT_TITLE_ONLY_OPENAPI_BODY),
+         "un schéma au titre seul"),
+        ((200, PARLANT_HEALTHY_BODY), (200, PARLANT_REORDERED_OPENAPI_BODY),
+         "un info qui ne s'ouvre pas sur title"),
+        ((200, PARLANT_HEALTHY_BODY), (200, PARLANT_QUOTED_OPENAPI_BODY),
+         "le schéma recopié sous une clé"),
+        ((200, PARLANT_HEALTHY_BODY), (200, PARLANT_QUOTED_IN_HTML_BODY),
+         "une page qui cite le schéma"),
+        ((200, PARLANT_HEALTHY_BODY), (200, PARLANT_AGENTS_BODY),
+         "la liste des agents à la place du schéma"),
+        ((200, PARLANT_HEALTHY_BODY), (200, PARLANT_HEALTHY_BODY),
+         "l'instantané servi sur les deux routes"),
+        ((200, PARLANT_OPENAPI_BODY), schema,
+         "le schéma servi sur les deux routes"),
+        ((200, PARLANT_HEALTHY_BODY), (200, PARLANT_LOGIN_PAGE_BODY),
+         "la page de connexion d'un proxy qui garde /openapi.json"),
+        ((200, PARLANT_LOGIN_PAGE_BODY), (200, PARLANT_LOGIN_PAGE_BODY),
+         "une page de connexion sur les deux routes"),
+        ((200, PARLANT_HEALTHY_BODY), (200, ""), "un corps vide"),
+        ((404, ""), (404, ""), "deux routes absentes"),
+    ):
+        assert not parlant_fires(healthz_response, openapi_response), (
+            f"le template conclut sur {why}")
+
+
+def test_parlant_and_the_other_documents_of_the_pack_stay_apart():
+    """
+    Le pack lit d'autres sondes de santé, dont plusieurs portent "status" et
+    une — Gravitino — "checks", et d'autres schémas FastAPI : aucune sonde
+    n'ouvre son document sur instance_id, aucun schéma ne s'intitule
+    « Parlant API ».
+    """
+    for body, product in (
+            (GRAVITINO_HEALTH_BODY, "Gravitino (status et checks)"),
+            (KOKORO_HEALTH_BODY, "Kokoro"),
+            (MINERU_OTHER_HEALTH_BODY, "une sonde versionnée"),
+            (OTHER_HEALTH_BODY, "une sonde quelconque")):
+        assert not parlant_fires((200, body), (200, PARLANT_OPENAPI_BODY)), (
+            f"le template lit le document de {product} comme un instantané")
+    for body, product in (
+            (OTHER_FASTAPI_OPENAPI_BODY, "une application FastAPI quelconque"),
+            (VLLM_OPENAPI_BODY, "vLLM"),
+            (LANGSERVE_OPENAPI_BODY, "LangServe")):
+        assert not parlant_fires((200, PARLANT_HEALTHY_BODY), (200, body)), (
+            f"le template lit le schéma de {product} comme celui de Parlant")
+
+
+def test_parlant_extractor_reports_the_served_version():
+    extractors = parlant_block().get("extractors") or []
+    assert len(extractors) == 1, (
+        "sous req-condition, chaque extracteur est évalué contre chaque "
+        "réponse : un second signalerait l'instance deux fois"
+    )
+    assert extractors[0].get("type") == "json"
+    assert extractors[0].get("part") == "body_2", (
+        "la version n'est que dans le schéma, pas dans l'instantané"
+    )
+    assert extractors[0].get("json") == [".info.version"]
+
+
+@pytest.mark.skipif(shutil.which("nuclei") is None, reason="nuclei absent")
+def test_parlant_matcher_compiles_and_fires_against_a_live_server():
+    """
+    `dsl_matcher_hits` réévalue les motifs en Python : seul un scan contre un
+    vrai serveur dit que le lexer de nuclei les lit pareil, que req-condition
+    numérote les réponses dans l'ordre des chemins, que le moteur n'émet que
+    deux GET sans en-tête Authorization et que l'extracteur rend la version.
+    """
+    def scan(healthz, openapi):
+        seen = []
+        routes = {PARLANT_HEALTHZ_ROUTE: healthz,
+                  PARLANT_OPENAPI_ROUTE: openapi}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                seen.append((self.command, self.path,
+                             self.headers.get("Authorization")))
+                if self.command == "GET" and self.path in routes:
+                    self.reply(*routes[self.path])
+                else:
+                    self.reply(404, PARLANT_NOT_FOUND_BODY)
+
+            # Toute autre méthode est consignée : le template n'en émet pas.
+            do_POST = do_PUT = do_DELETE = do_HEAD = do_OPTIONS = do_GET
+
+            def reply(self, code, payload):
+                data = payload.encode("utf-8")
+                self.send_response(code)
+                self.send_header("Server", "uvicorn")
+                self.send_header("Content-Type",
+                                 "text/html" if payload.startswith("<")
+                                 else "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Vary", "Origin")
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            r = subprocess.run(
+                ["nuclei", "-t", PARLANT_TEMPLATE,
+                 "-u", "http://127.0.0.1:%d" % server.server_port,
+                 "-duc", "-auth=false", "-jsonl", "-silent"],
+                capture_output=True, text=True, timeout=90,
+                stdin=subprocess.DEVNULL,
+            )
+        finally:
+            server.shutdown()
+        assert r.returncode == 0, r.stdout + r.stderr
+        results = [json.loads(line) for line in r.stdout.splitlines()
+                   if line.strip()]
+        assert {item.get("template-id") for item in results} <= {
+            "parlant-server-exposed"}, r.stdout + r.stderr
+        return (seen, len(results),
+                sorted({value for item in results
+                        for value in (item.get("extracted-results") or [])}))
+
+    schema = (200, PARLANT_OPENAPI_BODY)
+    seen, hits, extracted = scan((200, PARLANT_HEALTHY_BODY), schema)
+    assert seen == [("GET", PARLANT_HEALTHZ_ROUTE, None),
+                    ("GET", PARLANT_OPENAPI_ROUTE, None)], (
+        f"deux GET, dans l'ordre, sans en-tête Authorization — {seen}"
+    )
+    assert hits == 1, f"une ligne de résultat par instance — {hits}"
+    assert extracted == ["4.0.9"], extracted
+
+    _, hits, _ = scan((200, PARLANT_UNHEALTHY_BODY), schema)
+    assert hits == 1, "le moteur perd l'instance en échec"
+
+    _, hits, extracted = scan((200, PARLANT_REINDENTED_BODY),
+                              (200, PARLANT_REINDENTED_OPENAPI_BODY))
+    assert hits == 1, "le moteur perd les corps réindentés"
+    assert extracted == ["4.0.9"], extracted
+
+    _, hits, _ = scan((503, PARLANT_HEALTHY_BODY), (503, PARLANT_OPENAPI_BODY))
+    assert hits == 1, "le moteur lit le statut"
+
+    for healthz, openapi in (
+            ((200, PARLANT_DENIED_HEALTH_BODY), (403, PARLANT_FORBIDDEN_BODY)),
+            ((200, PARLANT_DENIED_HEALTH_BODY), schema),
+            ((200, PARLANT_HEALTHY_BODY), (403, PARLANT_FORBIDDEN_BODY)),
+            ((200, PARLANT_QUOTED_BODY), schema),
+            ((200, PARLANT_OK_STATUS_BODY), schema),
+            ((200, PARLANT_HEALTHY_BODY),
+             (200, PARLANT_OTHER_DESCRIPTION_OPENAPI_BODY)),
+            ((200, PARLANT_HEALTHY_BODY), (200, OTHER_FASTAPI_OPENAPI_BODY))):
+        _, hits, _ = scan(healthz, openapi)
+        assert hits == 0, (healthz[1][:120], openapi[1][:120])

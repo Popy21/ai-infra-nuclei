@@ -29,7 +29,7 @@ est ouvert.
 amont.
 
 <!-- couverture -->
-165 templates, 162 produits.
+166 templates, 163 produits.
 
 | Produit | Template | Sévérité |
 | --- | --- | --- |
@@ -153,6 +153,7 @@ amont.
 | opik | [`opik-projects-exposed`](templates/exposure/opik-projects-exposed.yaml) | high |
 | optuna-dashboard | [`optuna-dashboard-exposed`](templates/exposure/optuna-dashboard-exposed.yaml) | high |
 | paddlex | [`paddlex-serving-health-exposed`](templates/exposure/paddlex-serving-health-exposed.yaml) | medium |
+| parlant | [`parlant-server-exposed`](templates/exposure/parlant-server-exposed.yaml) | high |
 | phoenix | [`arize-phoenix-exposed`](templates/exposure/arize-phoenix-exposed.yaml) | high |
 | portkey-gateway | [`portkey-gateway-exposed`](templates/exposure/portkey-gateway-exposed.yaml) | medium |
 | prefect | [`prefect-server-admin-exposed`](templates/exposure/prefect-server-admin-exposed.yaml) | high |
