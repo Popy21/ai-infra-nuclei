@@ -1,0 +1,114 @@
+id: guardrails-ai-server-exposed
+
+info:
+  name: Guardrails AI Server - Unauthenticated Guards API Exposed
+  author: popy21
+  severity: high
+  description: |
+    Guardrails AI server (guardrails-ai/guardrails-api) est le serveur FastAPI
+    qui héberge les guards de Guardrails AI : lancé par guardrails start (paquet
+    guardrails-ai/guardrails) ou guardrails-api start, il sert sur le port 8000
+    la lecture des guards et leurs routes de validation. create_app() n'ajoute
+    que le CORS (CORSMiddleware, allow_origins=["*"]) et, s'il existe, un
+    middleware.py fourni par l'opérateur ; guardrails_api/api/guards.py déclare
+    @router.get("/guards") et @router.get("/guards/{id}") sans Depends ni
+    contrôle de clé, et le GUARDRAILS_API_KEY que liste le README n'est lu par
+    aucun fichier de guardrails_api. Le Dockerfile du dépôt lance CMD uvicorn --factory
+    'guardrails_api.app:create_app' --host 0.0.0.0 --port ${PORT} avec ENV
+    PORT=8000 ; la CLI, elle, appelle uvicorn.run(app, port=port,
+    env_file=env_file_path) sans host, et uvicorn (0.49.0) écoute alors par
+    défaut sur 127.0.0.1.
+    GET /guards/<id> décode l'identifiant (decoded_guard_id =
+    unquote_plus(id)) et le cherche dans le client de guards. En mémoire (sans
+    PGHOST ni DB_URL), memory_guard_client.py lève HttpError(status=404,
+    message="NotFound", cause="A Guard with the id {id} does not exist!" ...),
+    que handle_error.py convertit en HTTPException(status_code=...,
+    detail=http_error.to_dict()) ; pg_guard_client.py lève la même HttpError
+    quand la ligne manque (lu, non exercé). L'identifiant interrogé est l'UUID
+    nul : Guard() prend id or str(uuid.uuid4()), et uuid4() n'écrit jamais cet
+    UUID-là.
+    Relevé sur une réplique — v0.4.4, commit 14a9fe1 (2026-08-13), sous les
+    versions de requirements-lock.txt (guardrails-ai 0.10.2, fastapi 0.137.2,
+    uvicorn 0.49.0), Python 3.12, un config.py qui définit un guard. Sans aucun
+    en-tête, GET /guards/00000000-0000-0000-0000-000000000000 rend 404,
+    application/json, 129 octets :
+    {"detail":{"status":404,"message":"NotFound","cause":"A Guard with the id 00000000-0000-0000-0000-000000000000 does not exist!"}}
+    ; GET /health-check rend 200 {"status":200,"message":"Ok"} (29 octets),
+    GET / rend "Hello, world!", une route absente {"detail":"Not Found"}.
+    GUARDRAILS_API_KEY=replica-key posée, la même requête sans en-tête rend le
+    même document de 129 octets. Contrôle négatif : la même réplique avec un
+    middleware.py qui exige un en-tête x-api-key rend 401
+    {"detail":"Unauthorized"} (25 octets) sur les deux routes, et, avec la
+    bonne clé, le même 404.
+    Avant v0.4.0 (2026-04-03), la route prenait un nom (/guards/{guard_name})
+    et le 404 portait une chaîne, "A Guard with the name ... does not exist!",
+    sans NotFound : ces versions ne sont pas couvertes.
+  impact: |
+    Un anonyme lit les politiques de validation de l'instance. Sur la réplique,
+    GET /guards rend 200 et 1321 octets : chaque guard avec son name, sa
+    description, ses validators (identifiant du validateur, onFail et kwargs —
+    "kwargs":{"word":"hunter2"}), son output_schema et son id, que GET
+    /guards/<id> rend un par un. Connaître les validateurs et leurs paramètres,
+    c'est savoir quelle sortie de LLM passera le filtre. La même absence de
+    garde vaut pour POST /guards/{id}/validate et POST
+    /guards/{id}/openai/v1/chat/completions : la validation prend
+    request.headers.get("x-openai-api-key", os.environ.get("OPENAI_API_KEY")),
+    donc un appel anonyme fait travailler le serveur sur la clé OPENAI_API_KEY
+    de l'opérateur. Avec PostgreSQL, POST /guards, PUT /guards/{id} et DELETE
+    /guards/{id} créent, remplacent et suppriment les guards sous le même
+    routeur. Ces routes POST, PUT et DELETE n'ont pas été exercées.
+  remediation: |
+    Le serveur n'a pas d'authentification à lui : GUARDRAILS_API_KEY ne la
+    pose pas. En fournir une par un middleware.py (option --middleware, ou
+    GR_MIDDLEWARE_FILE_PATH) qui refuse toute requête sans jeton valide, ou ne
+    publier le serveur que derrière un reverse proxy authentifiant. Lier le
+    port 8000 à 127.0.0.1 (ne pas remplacer le --host 0.0.0.0 du Dockerfile par
+    une publication ouverte du conteneur). Une instance restée ouverte a pu
+    consommer la clé OPENAI_API_KEY du serveur : la changer et relire sa
+    consommation. Vérifier depuis l'extérieur que GET
+    /guards/00000000-0000-0000-0000-000000000000 rend 401.
+  reference:
+    - https://github.com/guardrails-ai/guardrails-api
+    - https://github.com/guardrails-ai/guardrails-api/blob/main/guardrails_api/app.py
+    - https://github.com/guardrails-ai/guardrails-api/blob/main/guardrails_api/api/guards.py
+    - https://github.com/guardrails-ai/guardrails-api/blob/main/guardrails_api/clients/memory_guard_client.py
+    - https://github.com/guardrails-ai/guardrails-api/blob/main/guardrails_api/utils/handle_error.py
+    - https://github.com/guardrails-ai/guardrails-api/blob/main/Dockerfile
+    - https://github.com/guardrails-ai/guardrails
+  metadata:
+    max-request: 1
+    vendor: guardrails-ai
+    product: guardrails-api
+  tags: ai,llm,guardrails,exposure,unauth,misconfig
+
+http:
+  # Une seule lecture, en GET, sans corps ni en-tête : GET /guards/<UUID nul>.
+  # Ce 404 n'est atteignable qu'après tout middleware d'authentification que
+  # l'opérateur aurait posé — le voir, c'est avoir traversé la pile sans
+  # en-tête — et il nomme le produit par la forme de HttpError.to_dict().
+  # Aucun guard n'est lu : GET /guards en rendrait les validateurs et leurs
+  # paramètres, et le constat n'a pas besoin de les recopier dans un rapport.
+  # GET /health-check n'est pas lu : {"status":200,"message":"Ok"} ne dit ni le
+  # produit ni l'absence de garde.
+  #
+  # Rien d'autre n'est touché : POST /guards/{id}/validate et POST
+  # /guards/{id}/openai/v1/chat/completions font appeler le LLM sur la clé du
+  # serveur, POST, PUT et DELETE /guards écrivent dans la base. Aucun en-tête
+  # x-api-key, Authorization ni x-openai-api-key : c'est l'accès anonyme qui est
+  # constaté.
+  - method: GET
+    path:
+      - "{{BaseURL}}/guards/00000000-0000-0000-0000-000000000000"
+
+    matchers:
+      # Le 404 et le document entier, ancré aux deux bouts : detail est l'objet
+      # de HttpError.to_dict(), status puis message puis cause dans l'ordre
+      # d'insertion du dictionnaire, et la cause reprend l'identifiant demandé
+      # — c'est elle qui dit que le handler de la route a tourné. Le
+      # {"detail":"Not Found"} de FastAPI, un {"detail":"Unauthorized"} de
+      # middleware ou une page qui citerait la réponse ne passent pas. Les \s*
+      # absorbent l'intermédiaire qui réindente.
+      - type: dsl
+        name: guard-not-found
+        dsl:
+          - 'status_code == 404 && regex("^\\{\\s*\"detail\"\\s*:\\s*\\{\\s*\"status\"\\s*:\\s*404\\s*,\\s*\"message\"\\s*:\\s*\"NotFound\"\\s*,\\s*\"cause\"\\s*:\\s*\"A Guard with the id 00000000-0000-0000-0000-000000000000 does not exist!\"\\s*\\}\\s*\\}$", trim_space(body))'

@@ -59021,3 +59021,348 @@ def test_localagi_matcher_compiles_and_fires_against_a_live_server():
                             (404, LOCALAGI_NOT_FOUND_BODY)):
         _, hits = scan(status, payload)
         assert hits == [], (status, payload[:120], hits)
+
+
+# --------------------------------------------------------------------------
+# Guardrails AI server (guardrails-ai/guardrails-api) : le serveur FastAPI des
+# guards de Guardrails AI, lancé par guardrails start ou guardrails-api start,
+# port 8000. create_app() n'ajoute que le CORS et un middleware.py facultatif
+# fourni par l'opérateur ; les routes /guards n'ont ni Depends ni clé.
+#
+# Ce que cette section amarre, et qui ne se devine pas :
+#
+#   - les corps relevés sont ceux d'une réplique : v0.4.4, commit 14a9fe1, sous
+#     les versions de requirements-lock.txt, Python 3.12, un config.py d'un
+#     guard ;
+#   - le 404 d'un identifiant inconnu porte en detail l'objet de
+#     HttpError.to_dict() — status, message, cause — et non la chaîne du
+#     HTTPException de la route, que le client mémoire ne laisse jamais
+#     atteindre ;
+#   - GUARDRAILS_API_KEY posée, la même requête sans en-tête rend le même
+#     document : la variable du README n'est appliquée par rien ;
+#   - avant v0.4.0 la route prenait un nom et le 404 était une chaîne.
+
+GUARDRAILS_AI_TEMPLATE = os.path.join(TEMPLATES_DIR, "exposure",
+                                      "guardrails-ai-server-exposed.yaml")
+
+# L'UUID nul : Guard() prend « id or str(uuid.uuid4()) », et uuid4() écrit
+# toujours le chiffre de version — jamais cet identifiant-là.
+GUARDRAILS_AI_NIL_ID = "00000000-0000-0000-0000-000000000000"
+GUARDRAILS_AI_GUARD_ROUTE = "/guards/" + GUARDRAILS_AI_NIL_ID
+
+# Verbatim, réplique : GET /guards/<UUID nul> sans en-tête, en mémoire. 129
+# octets — le même document GUARDRAILS_API_KEY posée.
+GUARDRAILS_AI_NOT_FOUND_BODY = (
+    '{"detail":{"status":404,"message":"NotFound","cause":"A Guard with the i'
+    'd 00000000-0000-0000-0000-000000000000 does not exist!"}}')
+
+# Verbatim, réplique : GET /health-check (29 octets), GET / (15 octets), une
+# route que FastAPI ne monte pas.
+GUARDRAILS_AI_HEALTH_BODY = '{"status":200,"message":"Ok"}'
+GUARDRAILS_AI_ROOT_BODY = '"Hello, world!"'
+GUARDRAILS_AI_ABSENT_BODY = '{"detail":"Not Found"}'
+
+# Verbatim, réplique sous un middleware.py qui exige x-api-key : 401 sur
+# /guards/<id> comme sur /health-check, 25 octets.
+GUARDRAILS_AI_UNAUTHORIZED_BODY = '{"detail":"Unauthorized"}'
+
+# Verbatim, réplique : le début de GET /guards (1321 octets), jusqu'aux
+# validateurs ; output_schema et id ne sont pas recopiés.
+GUARDRAILS_AI_GUARDS_HEAD = (
+    '[{"name":"pii-guard","description":"Blocks the secret word","validators"'
+    ':[{"id":"replica/no-secret-word","on":"$","onFail":"exception","args":nu'
+    'll,"kwargs":{"word":"hunter2"}}],')
+GUARDRAILS_AI_GUARDS_BODY = GUARDRAILS_AI_GUARDS_HEAD[:-1] + "}]"
+
+
+def guardrails_ai_compact(document):
+    """FastAPI : compact, ordre d'insertion des dictionnaires."""
+    return json.dumps(document, separators=(",", ":"), ensure_ascii=False)
+
+
+def guardrails_ai_not_found(drop=(), **changes):
+    """Le 404 relevé, une clé de detail changée ou retirée."""
+    document = json.loads(GUARDRAILS_AI_NOT_FOUND_BODY)
+    for key in drop:
+        del document["detail"][key]
+    document["detail"].update(changes)
+    return guardrails_ai_compact(document)
+
+
+# Composé d'après v0.3.0 (guards.py, get_guard) : le client mémoire rend None,
+# et la route lève HTTPException(404, detail=f"A Guard with the name ... does
+# not exist!"), une chaîne.
+GUARDRAILS_AI_PRE_040_BODY = guardrails_ai_compact({
+    "detail": "A Guard with the name %s does not exist!" % GUARDRAILS_AI_NIL_ID})
+
+# Le 404 relevé réindenté par un intermédiaire.
+GUARDRAILS_AI_REINDENTED_BODY = json.dumps(
+    json.loads(GUARDRAILS_AI_NOT_FOUND_BODY), indent=2)
+
+# Le 404 recopié sous une clé, ou cité dans une page.
+GUARDRAILS_AI_QUOTED_BODY = (
+    '{"guardrails":%s,"checked_at":0}' % GUARDRAILS_AI_NOT_FOUND_BODY)
+GUARDRAILS_AI_QUOTED_IN_HTML_BODY = (
+    "<html><body><pre>%s</pre></body></html>" % GUARDRAILS_AI_NOT_FOUND_BODY)
+
+# Un 404 d'une autre forme : sans detail, sans cause, un autre message, un
+# autre identifiant, des clés dans un autre ordre.
+GUARDRAILS_AI_BARE_BODY = guardrails_ai_compact(
+    json.loads(GUARDRAILS_AI_NOT_FOUND_BODY)["detail"])
+GUARDRAILS_AI_NO_CAUSE_BODY = guardrails_ai_not_found(drop=("cause",))
+GUARDRAILS_AI_OTHER_MESSAGE_BODY = guardrails_ai_not_found(message="Not Found")
+GUARDRAILS_AI_OTHER_ID_BODY = guardrails_ai_not_found(
+    cause="A Guard with the id pii-guard does not exist!")
+GUARDRAILS_AI_REORDERED_BODY = guardrails_ai_compact({"detail": {
+    "cause": "A Guard with the id %s does not exist!" % GUARDRAILS_AI_NIL_ID,
+    "message": "NotFound", "status": 404}})
+
+
+def guardrails_ai_block():
+    doc = load(GUARDRAILS_AI_TEMPLATE)
+    blocks = [b for b in (doc.get("http") or [])
+              if "{{BaseURL}}%s" % GUARDRAILS_AI_GUARD_ROUTE
+              in (b.get("path") or [])]
+    assert blocks, "le template n'interroge pas GET /guards/<UUID nul>"
+    return blocks[0]
+
+
+def guardrails_ai_matcher():
+    found = [m for m in guardrails_ai_block().get("matchers") or []
+             if m.get("name") == "guard-not-found"]
+    assert len(found) == 1, "matcher 'guard-not-found' absent ou en double"
+    return found[0]
+
+
+def guardrails_ai_fires(status, body):
+    """Un bloc, une requête : `body` est la réponse que le moteur juge."""
+    return dsl_matcher_hits(guardrails_ai_matcher(), [(status, body)])
+
+
+def test_guardrails_ai_fixtures_hold_the_bodies_read_on_the_replica():
+    for body, size in ((GUARDRAILS_AI_NOT_FOUND_BODY, 129),
+                       (GUARDRAILS_AI_HEALTH_BODY, 29),
+                       (GUARDRAILS_AI_ROOT_BODY, 15),
+                       (GUARDRAILS_AI_UNAUTHORIZED_BODY, 25)):
+        assert len(body.encode("utf-8")) == size, (
+            f"le Content-Length relevé — {body[:40]}")
+    assert guardrails_ai_not_found() == GUARDRAILS_AI_NOT_FOUND_BODY, (
+        "la sérialisation compacte ne rend plus le corps relevé : les corps "
+        "composés ne diraient plus rien du serveur réel"
+    )
+    detail = json.loads(GUARDRAILS_AI_NOT_FOUND_BODY)["detail"]
+    assert list(detail) == ["status", "message", "cause"], (
+        "HttpError.to_dict() : status, message, puis cause")
+    assert detail["status"] == 404 and detail["message"] == "NotFound"
+    assert detail["cause"] == (
+        "A Guard with the id %s does not exist!" % GUARDRAILS_AI_NIL_ID)
+    assert json.loads(GUARDRAILS_AI_HEALTH_BODY) == {
+        "status": 200, "message": "Ok"}
+    assert json.loads(GUARDRAILS_AI_ROOT_BODY) == "Hello, world!"
+    guard = json.loads(GUARDRAILS_AI_GUARDS_BODY)[0]
+    assert list(guard) == ["name", "description", "validators"]
+    assert guard["validators"][0]["kwargs"] == {"word": "hunter2"}, (
+        "GET /guards rend les paramètres des validateurs")
+    assert str(uuid.UUID(GUARDRAILS_AI_NIL_ID)) == GUARDRAILS_AI_NIL_ID
+    assert all(uuid.uuid4().version == 4 for _ in range(16))
+    assert uuid.UUID(GUARDRAILS_AI_NIL_ID).version is None, (
+        "uuid4() n'écrit jamais l'UUID nul : il ne nomme aucun guard")
+
+
+def test_guardrails_ai_probe_reads_one_unknown_guard_and_nothing_else():
+    doc = load(GUARDRAILS_AI_TEMPLATE)
+    assert request_routes(doc) == {("GET", GUARDRAILS_AI_GUARD_ROUTE)}, (
+        "le template ne lit que /guards/<UUID nul> : /guards rendrait les "
+        "validateurs, et les routes de validation consomment la clé LLM du "
+        "serveur"
+    )
+    assert len(doc["http"]) == 1
+    block = guardrails_ai_block()
+    assert block.get("path") == ["{{BaseURL}}%s" % GUARDRAILS_AI_GUARD_ROUTE]
+    assert str(block.get("method", "GET")).upper() == "GET"
+    assert not block.get("body") and not block.get("raw"), (
+        "aucune requête ne porte de corps")
+    assert not block.get("headers"), (
+        "aucun en-tête : c'est l'accès anonyme qui est constaté")
+    assert not block.get("req-condition"), "une seule requête"
+    assert not block.get("extractors"), "aucun guard n'est lu"
+    info = doc["info"]
+    meta = info.get("metadata") or {}
+    assert meta.get("max-request") == 1
+    assert meta.get("vendor") == "guardrails-ai"
+    assert meta.get("product") == "guardrails-api", (
+        "un produit distinct de nemo-guardrails, que le pack couvre déjà")
+    assert info["severity"] == "high"
+
+    description = re.sub(r"\s+", " ", info["description"])
+    for quote in (
+            'allow_origins=["*"]',
+            '@router.get("/guards/{id}")',
+            "decoded_guard_id = unquote_plus(id)",
+            'cause="A Guard with the id {id} does not exist!"',
+            "detail=http_error.to_dict()",
+            "CMD uvicorn --factory 'guardrails_api.app:create_app' --host "
+            "0.0.0.0 --port ${PORT}",
+            "ENV PORT=8000",
+            "uvicorn.run(app, port=port, env_file=env_file_path)",
+            "127.0.0.1",
+            "id or str(uuid.uuid4())"):
+        assert quote in description, (
+            f"ce qui fonde le défaut est relevé à la source — {quote}")
+    for fragment in (GUARDRAILS_AI_NOT_FOUND_BODY, GUARDRAILS_AI_HEALTH_BODY,
+                     GUARDRAILS_AI_UNAUTHORIZED_BODY):
+        assert fragment in description, (
+            f"le corps relevé sur la réplique est écrit dans le template — "
+            f"{fragment[:40]}")
+    for marker in ("v0.4.4", "14a9fe1", "129 octets", "29 octets",
+                   "25 octets", "GUARDRAILS_API_KEY=replica-key",
+                   "Avant v0.4.0", "A Guard with the name",
+                   "ne sont pas couvertes", "(lu, non exercé)"):
+        assert marker in description, (
+            f"ce qui a été relevé, et où s'arrête la couverture — {marker}")
+    impact = re.sub(r"\s+", " ", info["impact"])
+    for route in ("GET /guards", '"kwargs":{"word":"hunter2"}',
+                  "POST /guards/{id}/validate",
+                  'request.headers.get("x-openai-api-key", '
+                  'os.environ.get("OPENAI_API_KEY"))',
+                  "DELETE /guards/{id}"):
+        assert route in impact, f"l'impact relevé à la source — {route}"
+    assert "n'ont pas été exercées" in impact, (
+        "l'impact dit où s'arrête ce qui a été exercé")
+    remediation = re.sub(r"\s+", " ", info["remediation"])
+    for step in ("middleware.py", "127.0.0.1", "OPENAI_API_KEY",
+                 "GUARDRAILS_API_KEY ne la pose pas"):
+        assert step in remediation, f"la remédiation — {step}"
+
+
+def test_guardrails_ai_matcher_rests_on_the_not_found_document():
+    block = guardrails_ai_block()
+    matchers = block.get("matchers") or []
+    assert [m.get("type") for m in matchers] == ["dsl"]
+    expressions = guardrails_ai_matcher().get("dsl") or []
+    assert len(expressions) == 1
+    assert "status_code == 404" in expressions[0], (
+        "le 404 est conjoint au document")
+    for fragment in ('\\"NotFound\\"', "A Guard with the id " +
+                     GUARDRAILS_AI_NIL_ID + " does not exist!"):
+        assert fragment in expressions[0], f"le matcher perd {fragment}"
+
+    for status, body, why in (
+        (404, GUARDRAILS_AI_NOT_FOUND_BODY, "le 404 relevé"),
+        (404, GUARDRAILS_AI_REINDENTED_BODY, "le 404 réindenté"),
+    ):
+        assert guardrails_ai_fires(status, body), (
+            f"le template ne reconnaît pas {why}")
+
+    for status, body, why in (
+        (200, GUARDRAILS_AI_NOT_FOUND_BODY, "le document sous un autre statut"),
+        (500, GUARDRAILS_AI_NOT_FOUND_BODY, "le document en 500"),
+        (401, GUARDRAILS_AI_UNAUTHORIZED_BODY, "le refus d'un middleware"),
+        (404, GUARDRAILS_AI_UNAUTHORIZED_BODY, "un refus rendu en 404"),
+        (404, GUARDRAILS_AI_ABSENT_BODY, "une route que FastAPI ne monte pas"),
+        (200, GUARDRAILS_AI_HEALTH_BODY, "le health-check seul"),
+        (200, GUARDRAILS_AI_ROOT_BODY, "la racine"),
+        (200, GUARDRAILS_AI_GUARDS_BODY, "la liste des guards"),
+        (404, GUARDRAILS_AI_PRE_040_BODY, "le 404 d'avant v0.4.0"),
+        (404, GUARDRAILS_AI_QUOTED_BODY, "le 404 recopié sous une clé"),
+        (404, GUARDRAILS_AI_QUOTED_IN_HTML_BODY, "une page qui cite le 404"),
+        (404, GUARDRAILS_AI_BARE_BODY, "le detail sans son enveloppe"),
+        (404, GUARDRAILS_AI_NO_CAUSE_BODY, "un 404 sans cause"),
+        (404, GUARDRAILS_AI_OTHER_MESSAGE_BODY, "un autre message"),
+        (404, GUARDRAILS_AI_OTHER_ID_BODY, "un autre identifiant"),
+        (404, GUARDRAILS_AI_REORDERED_BODY, "les clés dans un autre ordre"),
+        (404, "", "un corps vide"),
+    ):
+        assert not guardrails_ai_fires(status, body), (
+            f"le template conclut sur {why}")
+
+
+def test_guardrails_ai_and_the_other_guardrails_of_the_pack_stay_apart():
+    """
+    Le pack couvre déjà NeMo Guardrails, et d'autres FastAPI y rendent un 404
+    ou un refus en detail : aucun ne porte l'objet de HttpError.to_dict().
+    """
+    for status, body, product in (
+            (200, NEMO_GUARDRAILS_CONFIGS_BODY, "NeMo Guardrails"),
+            (404, NEMO_GUARDRAILS_NOT_FOUND_BODY, "NeMo Guardrails (404)"),
+            (404, DOCLING_POLL_MISSING_BODY, "Docling Serve"),
+            (401, LANGGRAPH_UNAUTHORIZED_BODY, "LangGraph"),
+            (401, ZENML_UNAUTHORIZED_BODY, "ZenML")):
+        assert not guardrails_ai_fires(status, body), (
+            f"le template lit le document de {product} comme celui de "
+            f"Guardrails AI")
+
+
+@pytest.mark.skipif(shutil.which("nuclei") is None, reason="nuclei absent")
+def test_guardrails_ai_matcher_compiles_and_fires_against_a_live_server():
+    """
+    `guardrails_ai_fires` rejoue le matcher en Python : seul un scan contre un
+    vrai serveur dit que le lexer de nuclei lit le motif pareil et que le
+    moteur n'émet qu'un GET sans en-tête d'authentification.
+    """
+    def scan(status, payload):
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                seen.append((self.command, self.path,
+                             self.headers.get("Authorization"),
+                             self.headers.get("x-api-key"),
+                             self.headers.get("x-openai-api-key")))
+                if (self.command == "GET"
+                        and self.path == GUARDRAILS_AI_GUARD_ROUTE):
+                    self.reply(status, payload)
+                else:
+                    self.reply(404, GUARDRAILS_AI_ABSENT_BODY)
+
+            # Toute autre méthode est consignée : le template n'en émet pas.
+            do_POST = do_PUT = do_DELETE = do_HEAD = do_OPTIONS = do_GET
+
+            def reply(self, code, body):
+                data = body.encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            r = subprocess.run(
+                ["nuclei", "-t", GUARDRAILS_AI_TEMPLATE,
+                 "-u", "http://127.0.0.1:%d" % server.server_port,
+                 "-duc", "-auth=false", "-jsonl", "-silent"],
+                capture_output=True, text=True, timeout=90,
+                stdin=subprocess.DEVNULL,
+            )
+        finally:
+            server.shutdown()
+        assert r.returncode == 0, r.stdout + r.stderr
+        lines = [json.loads(line) for line in r.stdout.splitlines()
+                 if line.strip()]
+        assert {item.get("template-id") for item in lines} <= {
+            "guardrails-ai-server-exposed"}, r.stdout + r.stderr
+        return seen, [item.get("matcher-name") for item in lines]
+
+    seen, hits = scan(404, GUARDRAILS_AI_NOT_FOUND_BODY)
+    assert seen == [("GET", GUARDRAILS_AI_GUARD_ROUTE, None, None, None)], (
+        f"un GET, sans en-tête d'authentification ni clé LLM — {seen}")
+    assert hits == ["guard-not-found"], hits
+
+    _, hits = scan(404, GUARDRAILS_AI_REINDENTED_BODY)
+    assert hits == ["guard-not-found"], hits
+
+    for status, payload in ((401, GUARDRAILS_AI_UNAUTHORIZED_BODY),
+                            (404, GUARDRAILS_AI_ABSENT_BODY),
+                            (404, GUARDRAILS_AI_PRE_040_BODY),
+                            (404, GUARDRAILS_AI_QUOTED_BODY),
+                            (200, GUARDRAILS_AI_NOT_FOUND_BODY)):
+        _, hits = scan(status, payload)
+        assert hits == [], (status, payload[:120], hits)

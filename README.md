@@ -29,7 +29,7 @@ est ouvert.
 amont.
 
 <!-- couverture -->
-167 templates, 164 produits.
+168 templates, 165 produits.
 
 | Produit | Template | Sévérité |
 | --- | --- | --- |
@@ -79,6 +79,7 @@ amont.
 | gpt-sovits | [`gpt-sovits-api-exposed`](templates/exposure/gpt-sovits-api-exposed.yaml) | high |
 | gradio | [`gradio-app-exposed`](templates/exposure/gradio-app-exposed.yaml) | medium |
 | gravitino | [`gravitino-metalakes-exposed`](templates/exposure/gravitino-metalakes-exposed.yaml) | high |
+| guardrails-api | [`guardrails-ai-server-exposed`](templates/exposure/guardrails-ai-server-exposed.yaml) | high |
 | h2o-3 | [`h2o-cluster-status-exposed`](templates/exposure/h2o-cluster-status-exposed.yaml) | high |
 | hami | [`hami-metrics-exposed`](templates/exposure/hami-metrics-exposed.yaml) | medium |
 | hayhooks | [`hayhooks-status-exposed`](templates/exposure/hayhooks-status-exposed.yaml) | high |
