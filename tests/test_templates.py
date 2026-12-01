@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shutil
+import ssl
 import subprocess
 import threading
 import uuid
@@ -59366,3 +59367,489 @@ def test_guardrails_ai_matcher_compiles_and_fires_against_a_live_server():
                             (200, GUARDRAILS_AI_NOT_FOUND_BODY)):
         _, hits = scan(status, payload)
         assert hits == [], (status, payload[:120], hits)
+
+
+# --------------------------------------------------------------------------
+# GPUd (leptonai/gpud) : le démon de supervision de nœuds GPU de Lepton AI,
+# lancé par gpud up ou gpud run. Serveur gin en HTTPS sur un certificat
+# auto-signé, 0.0.0.0:15132 par défaut, sans aucun intergiciel
+# d'authentification.
+#
+# Ce que cette section amarre, et qui ne se devine pas :
+#
+#   - les corps relevés sont ceux de la release officielle v0.14.4
+#     (gpud_v0.14.4_linux_amd64_ubuntu22.04.tgz), dans un conteneur
+#     ubuntu:22.04 sans GPU NVIDIA ni containerd ;
+#   - toutes les balises de MachineInfo sont omitempty : sur un tel hôte,
+#     gpuDriverVersion, cudaVersion et machineID manquent, mais gpudVersion
+#     (premier champ, jamais vide) et gpuInfo (pointeur toujours non nul,
+#     écrit {}) restent ;
+#   - lancé avec --components none, le démon sert encore /machine-info mais
+#     /v1/states rend null : cette instance n'est pas couverte ;
+#   - en clair sur le port TLS, le serveur de Go rend 400.
+
+GPUD_TEMPLATE = os.path.join(TEMPLATES_DIR, "exposure",
+                             "gpud-machine-info-exposed.yaml")
+GPUD_MACHINE_INFO_ROUTE = "/machine-info"
+GPUD_STATES_ROUTE = "/v1/states"
+
+# Verbatim, réplique : GET /machine-info sans en-tête. 716 octets.
+GPUD_MACHINE_INFO_BODY = (
+    '{"gpudVersion":"v0.14.4","kernelVersion":"6.10.14-linuxkit","osImage":'
+    '"Ubuntu 22.04.5 LTS","operatingSystem":"linux","bootID":"342734d4-4590'
+    '-4201-bcb7-ff73b4a3dc63","hostname":"bf2d687b5400","uptime":"2026-11-2'
+    '8T22:47:37Z","cpuInfo":{"type":"VirtualApple @ 2.50GHz","manufacturer"'
+    ':"VirtualApple","architecture":"amd64","logicalCores":8,"cpusPerCore":'
+    '1,"numCores":8,"numSockets":1},"memoryInfo":{"totalBytes":12529836032}'
+    ',"gpuInfo":{},"diskInfo":{"blockDevices":[{"name":"/dev/vda1","type":"'
+    'part","size":395135942656,"used":43105529856,"rota":true,"mountPoint":'
+    '"/etc/hosts","fsType":"ext4","parents":["/dev/vda"]}]},"nicInfo":{"pri'
+    'vateIPInterfaces":[{"interface":"eth0","mac":"6e:c5:f3:25:75:f3","ip":'
+    '"172.17.0.2"}]}}')
+
+# Verbatim, réplique : le début de GET /v1/states (4996 octets, treize
+# composants), jusqu'à la première entrée ; les douze autres ne sont pas
+# recopiées.
+GPUD_STATES_HEAD = (
+    '[{"component":"containerd","states":[{"time":"2026-12-01T08:38:21Z","c'
+    'omponent":"containerd","name":"containerd","health":"Healthy","reason"'
+    ':"containerd not installed"}]},')
+GPUD_STATES_BODY = GPUD_STATES_HEAD[:-1] + "]"
+
+# Verbatim, réplique : GET /healthz (30 octets), une route absente (18 octets,
+# text/plain), et une requête en clair sur le port TLS (400, 48 octets).
+GPUD_HEALTHZ_BODY = '{"status":"ok","version":"v1"}'
+GPUD_NOT_FOUND_BODY = "404 page not found"
+GPUD_PLAIN_HTTP_BODY = "Client sent an HTTP request to an HTTPS server.\n"
+
+# Verbatim, réplique lancée avec --components none : GET /v1/states.
+GPUD_NO_COMPONENTS_STATES_BODY = "null"
+
+# L'ordre des champs de MachineInfo dans api/v1/types.go, que encoding/json
+# suit à l'écriture.
+GPUD_MACHINE_INFO_FIELDS = (
+    "gpudVersion", "gpuDriverVersion", "cudaVersion",
+    "containerRuntimeVersion", "tailscaleVersion", "kernelVersion",
+    "osImage", "operatingSystem", "systemUUID", "machineID", "bootID",
+    "hostname", "uptime", "cpuInfo", "memoryInfo", "gpuInfo", "diskInfo",
+    "nicInfo", "firmware")
+
+
+def gpud_compact(document):
+    """encoding/json : compact, champs dans l'ordre de la structure."""
+    return json.dumps(document, separators=(",", ":"), ensure_ascii=False)
+
+
+def gpud_machine_info(drop=(), **changes):
+    """Le MachineInfo relevé, des champs ajoutés, changés ou retirés."""
+    document = json.loads(GPUD_MACHINE_INFO_BODY)
+    document.update(changes)
+    for key in drop:
+        del document[key]
+    return gpud_compact({key: document[key] for key in GPUD_MACHINE_INFO_FIELDS
+                         if key in document})
+
+
+# Composé d'après api/v1/types.go : le même nœud doté d'un GPU NVIDIA, d'un
+# pilote, de CUDA et de /etc/machine-id. Les valeurs sont inventées, les clés
+# et leur ordre sont ceux de la structure.
+GPUD_NVIDIA_MACHINE_INFO_BODY = gpud_machine_info(
+    gpuDriverVersion="570.86.15", cudaVersion="12.8",
+    machineID="4f0c6d1e9a2b47c8b1d3e5f7a9c0b2d4",
+    gpuInfo={"product": "NVIDIA-H100-80GB-HBM3", "manufacturer": "NVIDIA",
+             "architecture": "hopper", "memory": "85520809984"})
+
+# Composé d'après docs/TUTORIALS.md : l'entrée que le tutoriel montre pour le
+# composant Xid, telle que jq l'indente.
+GPUD_NVIDIA_STATES_BODY = (
+    '[\n  {\n    "component": "accelerator-nvidia-error-xid",\n'
+    '    "states": [\n      {\n        "time": null,\n'
+    '        "name": "error_xid",\n        "health": "Unhealthy",\n'
+    '        "reason": "XID 74 (NVLINK Error) detected on PCI:0000:04:00",\n'
+    '        "suggested_actions": {\n          "description": "",\n'
+    '          "repair_actions": [\n            "REBOOT_SYSTEM"\n'
+    '          ]\n        }\n      }\n    ]\n  }\n]\n')
+
+# Composé d'après getHealthStates : un nom de composant que le registre ne
+# rend plus garde son entrée, states nul.
+GPUD_UNREGISTERED_STATES_BODY = '[{"component":"containerd","states":null}]'
+
+# Composé d'après handlers_machine_info.go : l'instance non initialisée. gin.H
+# est une map, donc clés triées, et errdefs.ErrNotFound, un errors.New, s'écrit
+# {}.
+GPUD_INSTANCE_NOT_FOUND_BODY = (
+    '{"code":{},"message":"gpud instance not found"}')
+
+# Les corps relevés réindentés par un intermédiaire.
+GPUD_REINDENTED_MACHINE_INFO_BODY = json.dumps(
+    json.loads(GPUD_MACHINE_INFO_BODY), indent=2)
+GPUD_REINDENTED_STATES_BODY = json.dumps(
+    json.loads(GPUD_STATES_BODY), indent=2)
+
+# MachineInfo d'une autre forme : sans gpuInfo, gpuInfo nul, une version
+# vide, gpudVersion qui n'ouvre pas le document.
+GPUD_NO_GPU_INFO_BODY = gpud_machine_info(drop=("gpuInfo",))
+GPUD_NULL_GPU_INFO_BODY = GPUD_MACHINE_INFO_BODY.replace(
+    '"gpuInfo":{}', '"gpuInfo":null')
+GPUD_EMPTY_VERSION_BODY = gpud_machine_info(gpudVersion="")
+GPUD_REORDERED_MACHINE_INFO_BODY = gpud_compact(dict(
+    [("gpuInfo", {})] + [(k, v) for k, v in
+                          json.loads(GPUD_MACHINE_INFO_BODY).items()
+                          if k != "gpuInfo"]))
+
+# Les documents recopiés sous une clé, ou cités dans une page.
+GPUD_QUOTED_MACHINE_INFO_BODY = (
+    '{"gpud":%s,"checked_at":0}' % GPUD_MACHINE_INFO_BODY)
+GPUD_QUOTED_IN_HTML_BODY = (
+    "<html><body><pre>%s</pre></body></html>" % GPUD_MACHINE_INFO_BODY)
+GPUD_QUOTED_STATES_BODY = '{"states":%s}' % GPUD_STATES_BODY
+
+# Des états d'une autre forme : un tableau vide, une entrée seule hors
+# tableau, states avant component.
+GPUD_EMPTY_STATES_BODY = "[]"
+GPUD_UNWRAPPED_STATES_BODY = GPUD_STATES_BODY[1:-1]
+GPUD_REORDERED_STATES_BODY = gpud_compact([{
+    "states": json.loads(GPUD_STATES_BODY)[0]["states"],
+    "component": "containerd"}])
+
+
+def gpud_block():
+    doc = load(GPUD_TEMPLATE)
+    blocks = [b for b in (doc.get("http") or [])
+              if "{{BaseURL}}%s" % GPUD_MACHINE_INFO_ROUTE
+              in (b.get("path") or [])]
+    assert blocks, "le template n'interroge pas GET /machine-info"
+    return blocks[0]
+
+
+def gpud_fires(machine_info=(200, GPUD_MACHINE_INFO_BODY),
+               states=(200, GPUD_STATES_BODY)):
+    scenario = {GPUD_MACHINE_INFO_ROUTE: machine_info,
+                GPUD_STATES_ROUTE: states}
+    block = gpud_block()
+    matchers = block.get("matchers") or []
+    assert matchers, "bloc sans matcher"
+    responses = []
+    for target in block.get("path") or []:
+        route = target.replace("{{BaseURL}}", "")
+        assert route in scenario, (
+            f"le template interroge un chemin non prévu : {route}")
+        responses.append(scenario[route])
+    return all(dsl_matcher_hits(m, responses) for m in matchers
+               if m.get("type") == "dsl")
+
+
+def test_gpud_fixtures_hold_the_bodies_read_on_the_replica():
+    for body, size in ((GPUD_MACHINE_INFO_BODY, 716),
+                       (GPUD_HEALTHZ_BODY, 30),
+                       (GPUD_NOT_FOUND_BODY, 18),
+                       (GPUD_PLAIN_HTTP_BODY, 48)):
+        assert len(body.encode("utf-8")) == size, (
+            f"le Content-Length relevé — {body[:40]}")
+    assert gpud_machine_info() == GPUD_MACHINE_INFO_BODY, (
+        "la sérialisation compacte dans l'ordre de la structure ne rend plus "
+        "le corps relevé : les corps composés ne diraient plus rien du "
+        "serveur réel"
+    )
+    info = json.loads(GPUD_MACHINE_INFO_BODY)
+    assert list(info)[0] == "gpudVersion" and info["gpudVersion"] == "v0.14.4"
+    assert info["gpuInfo"] == {}, "un pointeur non nul, même sans GPU"
+    for absent in ("gpuDriverVersion", "cudaVersion", "machineID",
+                   "systemUUID", "containerRuntimeVersion",
+                   "tailscaleVersion", "firmware"):
+        assert absent not in info, (
+            f"omitempty : {absent} manquait sur la réplique sans GPU")
+    assert set(info) <= set(GPUD_MACHINE_INFO_FIELDS)
+    nvidia = json.loads(GPUD_NVIDIA_MACHINE_INFO_BODY)
+    assert [k for k in GPUD_MACHINE_INFO_FIELDS if k in nvidia] == list(nvidia)
+    states = json.loads(GPUD_STATES_BODY)
+    assert list(states[0]) == ["component", "states"], (
+        "ComponentHealthStates : component, puis states")
+    assert list(states[0]["states"][0]) == [
+        "time", "component", "name", "health", "reason"]
+    assert GPUD_STATES_HEAD.endswith("}]},"), "la première entrée, entière"
+    assert json.loads(GPUD_NVIDIA_STATES_BODY)[0]["states"][0]["name"] == (
+        "error_xid")
+    assert json.loads(GPUD_HEALTHZ_BODY) == {"status": "ok", "version": "v1"}
+    assert json.loads(GPUD_NO_COMPONENTS_STATES_BODY) is None
+
+
+def test_gpud_probe_only_reads_the_two_routes():
+    doc = load(GPUD_TEMPLATE)
+    assert request_routes(doc) == {("GET", GPUD_MACHINE_INFO_ROUTE),
+                                   ("GET", GPUD_STATES_ROUTE)}, (
+        "le template ne lit que /machine-info et /v1/states : POST "
+        "/inject-fault, DELETE /v1/components et POST "
+        "/v1/health-states/set-healthy écrivent dans l'état du démon"
+    )
+    assert len(doc["http"]) == 1
+    block = gpud_block()
+    assert block.get("path") == ["{{BaseURL}}%s" % GPUD_MACHINE_INFO_ROUTE,
+                                 "{{BaseURL}}%s" % GPUD_STATES_ROUTE], (
+        "l'ordre des chemins donne son numéro à chaque body_N")
+    assert str(block.get("method", "GET")).upper() == "GET"
+    assert block.get("req-condition") is True, (
+        "sans req-condition, body_1 et body_2 n'existent pas")
+    assert not block.get("body") and not block.get("raw"), (
+        "aucune requête ne porte de corps")
+    assert not block.get("headers"), (
+        "aucun en-tête : c'est l'accès anonyme qui est constaté")
+    info = doc["info"]
+    meta = info.get("metadata") or {}
+    assert meta.get("max-request") == 2
+    assert meta.get("vendor") == "leptonai"
+    assert meta.get("product") == "gpud"
+    assert info["severity"] == "medium"
+
+    description = re.sub(r"\s+", " ", info["description"])
+    for quote in (
+            'fmt.Sprintf("0.0.0.0:%d", pkgconfig.DefaultGPUdPort)',
+            "DefaultGPUdPort = 15132",
+            'srv.ListenAndServeTLS("", "")',
+            'Organization: []string{"Lepton AI"}',
+            "requestid.New(), ginzap.Ginzap(...) et "
+            "ginzap.RecoveryWithZap(...)",
+            "router.GET(URLPathMachineInfo, globalHandler.machineInfo)",
+            'const URLPathMachineInfo = "/machine-info"',
+            "c.JSON(http.StatusOK, info)",
+            'flags := "--log-level=info --log-file=/var/log/gpud.log"',
+            "GPUdVersion: version.Version",
+            "curl -kL https://localhost:15132/machine-info"):
+        assert quote in description, (
+            f"ce qui fonde le défaut est relevé à la source — {quote}")
+    for fragment in (GPUD_MACHINE_INFO_BODY[:120], GPUD_STATES_HEAD,
+                     GPUD_HEALTHZ_BODY, GPUD_PLAIN_HTTP_BODY.strip()):
+        assert fragment in description, (
+            f"le corps relevé sur la réplique est écrit dans le template — "
+            f"{fragment[:40]}")
+    for marker in ("v0.14.4", "gpud_v0.14.4_linux_amd64_ubuntu22.04.tgz",
+                   "716 octets", "4996 octets", "30 octets",
+                   '"gpuInfo":{}', "--listen-address 127.0.0.1:15132",
+                   "--components none", "rend null",
+                   "n'est pas couverte", "n'ont pas été lancées"):
+        assert marker in description, (
+            f"ce qui a été relevé, et où s'arrête la couverture — {marker}")
+    impact = re.sub(r"\s+", " ", info["impact"])
+    for route in ("GET /machine-info", "GET /v1/states", "POST /inject-fault",
+                  "DELETE /v1/components",
+                  "POST /v1/health-states/set-healthy", "GET /admin/config"):
+        assert route in impact, f"l'impact relevé à la source — {route}"
+    assert "ni relus ni exercés" in impact, (
+        "l'impact dit où s'arrête ce qui a été exercé")
+    remediation = re.sub(r"\s+", " ", info["remediation"])
+    for step in ("--listen-address 127.0.0.1:15132", "/etc/default/gpud",
+                 "15132", "n'authentifie pas l'appelant"):
+        assert step in remediation, f"la remédiation — {step}"
+
+
+def test_gpud_matcher_rests_on_both_documents_not_on_status():
+    matchers = gpud_block().get("matchers") or []
+    assert [m.get("type") for m in matchers] == ["dsl"], (
+        "aucun matcher de statut ni de mot : sous req-condition, seul le DSL "
+        "lie les deux réponses"
+    )
+    assert matchers[0].get("condition") == "and"
+    assert matchers[0].get("name") == "machine-info-and-states"
+    expressions = matchers[0].get("dsl") or []
+    assert len(expressions) == 2
+    assert not any("status_code" in e for e in expressions), (
+        "le statut n'est pas lu : seuls les corps nomment le produit")
+    machine_info, states = expressions
+    assert "body_1" in machine_info and "body_2" not in machine_info
+    assert "body_2" in states and "body_1" not in states
+    for key in ('\\"gpudVersion\\"', '\\"gpuInfo\\"'):
+        assert key in machine_info, f"le matcher de /machine-info perd {key}"
+    for key in ('\\"component\\"', '\\"states\\"'):
+        assert key in states, f"le matcher de /v1/states perd {key}"
+
+    for machine_info_body, states_body, why in (
+        (GPUD_MACHINE_INFO_BODY, GPUD_STATES_BODY, "la réplique relevée"),
+        (GPUD_NVIDIA_MACHINE_INFO_BODY, GPUD_NVIDIA_STATES_BODY,
+         "un nœud NVIDIA"),
+        (GPUD_REINDENTED_MACHINE_INFO_BODY, GPUD_REINDENTED_STATES_BODY,
+         "les corps réindentés"),
+        (GPUD_MACHINE_INFO_BODY, GPUD_UNREGISTERED_STATES_BODY,
+         "une entrée aux states nuls"),
+    ):
+        assert gpud_fires((200, machine_info_body), (200, states_body)), (
+            f"le template ne reconnaît pas {why}")
+    assert gpud_fires((503, GPUD_MACHINE_INFO_BODY), (503, GPUD_STATES_BODY)), (
+        "le statut ne décide de rien : seuls les corps sont lus")
+
+    states_ok = (200, GPUD_STATES_BODY)
+    machine_info_ok = (200, GPUD_MACHINE_INFO_BODY)
+    for machine_info_response, states_response, why in (
+        ((404, GPUD_INSTANCE_NOT_FOUND_BODY), states_ok,
+         "l'instance non initialisée"),
+        ((200, GPUD_HEALTHZ_BODY), (200, GPUD_HEALTHZ_BODY),
+         "/healthz servi sur les deux routes"),
+        ((404, GPUD_NOT_FOUND_BODY), (404, GPUD_NOT_FOUND_BODY),
+         "deux routes absentes"),
+        ((400, GPUD_PLAIN_HTTP_BODY), (400, GPUD_PLAIN_HTTP_BODY),
+         "le démon interrogé en clair"),
+        (machine_info_ok, (200, GPUD_NO_COMPONENTS_STATES_BODY),
+         "une instance lancée avec --components none"),
+        (machine_info_ok, (200, GPUD_EMPTY_STATES_BODY), "des états vides"),
+        (machine_info_ok, (200, GPUD_UNWRAPPED_STATES_BODY),
+         "une entrée hors tableau"),
+        (machine_info_ok, (200, GPUD_REORDERED_STATES_BODY),
+         "states avant component"),
+        (machine_info_ok, (200, GPUD_QUOTED_STATES_BODY),
+         "les états recopiés sous une clé"),
+        (machine_info_ok, (404, GPUD_NOT_FOUND_BODY), "sans /v1/states"),
+        (machine_info_ok, machine_info_ok,
+         "/machine-info servi sur les deux routes"),
+        ((200, GPUD_NO_GPU_INFO_BODY), states_ok, "un MachineInfo sans gpuInfo"),
+        ((200, GPUD_NULL_GPU_INFO_BODY), states_ok, "gpuInfo nul"),
+        ((200, GPUD_EMPTY_VERSION_BODY), states_ok, "une version vide"),
+        ((200, GPUD_REORDERED_MACHINE_INFO_BODY), states_ok,
+         "gpudVersion qui n'ouvre pas le document"),
+        ((200, GPUD_QUOTED_MACHINE_INFO_BODY), states_ok,
+         "le MachineInfo recopié sous une clé"),
+        ((200, GPUD_QUOTED_IN_HTML_BODY), states_ok,
+         "une page qui cite le MachineInfo"),
+        ((200, GPUD_STATES_BODY), states_ok, "les états servis sur les deux"),
+        ((200, ""), (200, ""), "des corps vides"),
+    ):
+        assert not gpud_fires(machine_info_response, states_response), (
+            f"le template conclut sur {why}")
+
+
+def test_gpud_and_the_other_gpu_documents_of_the_pack_stay_apart():
+    """
+    Le pack lit d'autres inventaires de GPU et de nœuds — DCGM et AMD en
+    Prometheus, ComfyUI, exo, Determined en JSON : aucun ne s'ouvre sur
+    gpudVersion.
+    """
+    for body, product in (
+            (DCGM_BODY, "DCGM Exporter"),
+            (DCGM_NOT_FOUND_BODY, "DCGM Exporter (404)"),
+            (AMD_DME_BODY, "AMD Device Metrics Exporter"),
+            (COMFYUI_SYSTEM_STATS_BODY, "ComfyUI"),
+            (EXO_STATE_BODY, "exo"),
+            (DETERMINED_MASTER_BODY, "Determined")):
+        assert not gpud_fires((200, body), (200, GPUD_STATES_BODY)), (
+            f"le template lit le document de {product} comme un MachineInfo")
+        assert not gpud_fires((200, GPUD_MACHINE_INFO_BODY), (200, body)), (
+            f"le template lit le document de {product} comme des états")
+
+
+def test_gpud_extractor_reports_the_served_version():
+    extractors = gpud_block().get("extractors") or []
+    assert len(extractors) == 1, (
+        "sous req-condition, chaque extracteur est évalué contre chaque "
+        "réponse : un second signalerait l'instance deux fois"
+    )
+    assert extractors[0].get("type") == "json"
+    assert extractors[0].get("part") == "body_1", (
+        "la version n'est que dans le MachineInfo")
+    assert extractors[0].get("json") == [".gpudVersion"], (
+        "seule la version est extraite : ni nom d'hôte ni identifiant de "
+        "machine dans le rapport")
+
+
+@pytest.mark.skipif(shutil.which("nuclei") is None
+                    or shutil.which("openssl") is None,
+                    reason="nuclei ou openssl absent")
+def test_gpud_matcher_compiles_and_fires_against_a_live_tls_server(tmp_path):
+    """
+    `dsl_matcher_hits` réévalue les motifs en Python : seul un scan contre un
+    vrai serveur — en TLS, sur un certificat auto-signé comme celui du démon —
+    dit que le lexer de nuclei les lit pareil, que req-condition numérote les
+    réponses dans l'ordre des chemins, que le moteur n'émet que deux GET sans
+    en-tête Authorization et que l'extracteur rend la version.
+    """
+    key, cert = tmp_path / "key.pem", tmp_path / "cert.pem"
+    subprocess.run(
+        ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+         "-keyout", str(key), "-out", str(cert), "-days", "1",
+         "-subj", "/O=Lepton AI"],
+        check=True, capture_output=True, timeout=60,
+        stdin=subprocess.DEVNULL,
+    )
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(str(cert), str(key))
+
+    def scan(machine_info, states):
+        seen = []
+        routes = {GPUD_MACHINE_INFO_ROUTE: machine_info,
+                  GPUD_STATES_ROUTE: states}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                seen.append((self.command, self.path,
+                             self.headers.get("Authorization")))
+                if self.command == "GET" and self.path in routes:
+                    self.reply(*routes[self.path])
+                else:
+                    self.reply(404, GPUD_NOT_FOUND_BODY)
+
+            # Toute autre méthode est consignée : le template n'en émet pas.
+            do_POST = do_PUT = do_DELETE = do_HEAD = do_OPTIONS = do_GET
+
+            def reply(self, code, payload):
+                data = payload.encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type",
+                                 "text/plain" if code == 404
+                                 else "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            r = subprocess.run(
+                ["nuclei", "-t", GPUD_TEMPLATE,
+                 "-u", "https://127.0.0.1:%d" % server.server_port,
+                 "-duc", "-auth=false", "-jsonl", "-silent"],
+                capture_output=True, text=True, timeout=90,
+                stdin=subprocess.DEVNULL,
+            )
+        finally:
+            server.shutdown()
+            server.server_close()
+        assert r.returncode == 0, r.stdout + r.stderr
+        results = [json.loads(line) for line in r.stdout.splitlines()
+                   if line.strip()]
+        assert {item.get("template-id") for item in results} <= {
+            "gpud-machine-info-exposed"}, r.stdout + r.stderr
+        return (seen, len(results),
+                sorted({value for item in results
+                        for value in (item.get("extracted-results") or [])}))
+
+    states_ok = (200, GPUD_STATES_BODY)
+    seen, hits, extracted = scan((200, GPUD_MACHINE_INFO_BODY), states_ok)
+    assert seen == [("GET", GPUD_MACHINE_INFO_ROUTE, None),
+                    ("GET", GPUD_STATES_ROUTE, None)], (
+        f"deux GET, dans l'ordre, sans en-tête Authorization — {seen}"
+    )
+    assert hits == 1, f"une ligne de résultat par instance — {hits}"
+    assert extracted == ["v0.14.4"], extracted
+
+    _, hits, extracted = scan((200, GPUD_REINDENTED_MACHINE_INFO_BODY),
+                              (200, GPUD_REINDENTED_STATES_BODY))
+    assert hits == 1, "le moteur perd les corps réindentés"
+    assert extracted == ["v0.14.4"], extracted
+
+    _, hits, _ = scan((200, GPUD_NVIDIA_MACHINE_INFO_BODY),
+                      (200, GPUD_NVIDIA_STATES_BODY))
+    assert hits == 1, "le moteur perd le nœud NVIDIA"
+
+    for machine_info, states in (
+            ((200, GPUD_MACHINE_INFO_BODY),
+             (200, GPUD_NO_COMPONENTS_STATES_BODY)),
+            ((404, GPUD_INSTANCE_NOT_FOUND_BODY), states_ok),
+            ((200, GPUD_HEALTHZ_BODY), (200, GPUD_HEALTHZ_BODY)),
+            ((200, GPUD_QUOTED_MACHINE_INFO_BODY), states_ok),
+            ((200, GPUD_NO_GPU_INFO_BODY), states_ok)):
+        _, hits, _ = scan(machine_info, states)
+        assert hits == 0, (machine_info[1][:120], states[1][:120])

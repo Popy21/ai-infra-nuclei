@@ -29,7 +29,7 @@ est ouvert.
 amont.
 
 <!-- couverture -->
-168 templates, 165 produits.
+169 templates, 166 produits.
 
 | Produit | Template | Sévérité |
 | --- | --- | --- |
@@ -77,6 +77,7 @@ amont.
 | gaudi-metric-exporter | [`gaudi-metric-exporter-exposed`](templates/exposure/gaudi-metric-exporter-exposed.yaml) | medium |
 | gpt-researcher | [`gpt-researcher-server-exposed`](templates/exposure/gpt-researcher-server-exposed.yaml) | high |
 | gpt-sovits | [`gpt-sovits-api-exposed`](templates/exposure/gpt-sovits-api-exposed.yaml) | high |
+| gpud | [`gpud-machine-info-exposed`](templates/exposure/gpud-machine-info-exposed.yaml) | medium |
 | gradio | [`gradio-app-exposed`](templates/exposure/gradio-app-exposed.yaml) | medium |
 | gravitino | [`gravitino-metalakes-exposed`](templates/exposure/gravitino-metalakes-exposed.yaml) | high |
 | guardrails-api | [`guardrails-ai-server-exposed`](templates/exposure/guardrails-ai-server-exposed.yaml) | high |

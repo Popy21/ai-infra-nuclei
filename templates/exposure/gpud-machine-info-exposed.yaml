@@ -1,0 +1,153 @@
+id: gpud-machine-info-exposed
+
+info:
+  name: GPUd - Unauthenticated Machine Info and Component Health States Exposed
+  author: popy21
+  severity: medium
+  description: |
+    GPUd (leptonai/gpud) est le démon de supervision de nœuds GPU de Lepton
+    AI — « GPUd automates monitoring, diagnostics, and issue identification
+    for GPUs » —, un binaire autonome lancé par sudo gpud up ou gpud run. Son
+    serveur gin sert en HTTPS sur un certificat ECDSA auto-signé généré au
+    démarrage (pkg/server/server.go : generateSelfSignedCert, Organization:
+    []string{"Lepton AI"} ; srv.ListenAndServeTLS("", "")), et il écoute par
+    défaut sur toutes les interfaces : le drapeau listen-address de gpud run
+    (cmd/gpud/command/command.go) a pour défaut fmt.Sprintf("0.0.0.0:%d",
+    pkgconfig.DefaultGPUdPort), et pkg/config/default.go pose
+    DefaultGPUdPort = 15132. gpud up n'y change rien : le fichier
+    /etc/default/gpud qu'il écrit (createDefaultEnvFileContent) part de
+    flags := "--log-level=info --log-file=/var/log/gpud.log" et n'y ajoute
+    que endpoint, data-dir, db-in-memory et session-protocol, jamais
+    listen-address. Aucun contrôle d'appelant : pkg/server/middleware.go
+    n'installe que requestid.New(), ginzap.Ginzap(...) et
+    ginzap.RecoveryWithZap(...), et server.go enregistre
+    router.GET(URLPathMachineInfo, globalHandler.machineInfo) à côté de
+    router.GET(URLPathHealthz, healthz()), de /metrics et du groupe /v1
+    (/states, /events, /metrics, /info, /components), sans groupe gardé.
+    docs/INTEGRATION.md documente l'appel tel quel : curl -kL
+    https://localhost:15132/machine-info.
+    Deux lectures, exigées ensemble. GET /machine-info
+    (pkg/server/handlers_machine_info.go, const URLPathMachineInfo =
+    "/machine-info") rend c.JSON(http.StatusOK, info), l'objet MachineInfo
+    de api/v1/types.go, dont toutes les balises sont omitempty — gpudVersion,
+    gpuDriverVersion, cudaVersion, containerRuntimeVersion, tailscaleVersion,
+    kernelVersion, osImage, operatingSystem, systemUUID, machineID, bootID,
+    hostname, uptime, cpuInfo, memoryInfo, gpuInfo, diskInfo, nicInfo,
+    firmware. pkg/machine-info/machine_info.go fixe ce qui reste toujours
+    présent : getMachineInfo pose GPUdVersion: version.Version en premier
+    champ (« 0.0.1+unknown » hors ldflags), et GetMachineGPUInfo rend un
+    pointeur non nul même sans GPU, que l'encodeur écrit "gpuInfo":{} ;
+    gpuDriverVersion, cudaVersion, machineID, systemUUID,
+    containerRuntimeVersion, tailscaleVersion et firmware, eux, peuvent
+    manquer. GET /v1/states (getHealthStates) rend le tableau
+    GPUdComponentHealthStates, chaque entrée ouverte sur "component" puis
+    "states" (ComponentHealthStates, balises sans omitempty).
+    Relevé sur une réplique — la release officielle v0.14.4
+    (gpud_v0.14.4_linux_amd64_ubuntu22.04.tgz, sha256 6f023971…), dans un
+    conteneur ubuntu:22.04 sans GPU NVIDIA ni containerd, lancée par gpud
+    run --enable-auto-update=false sans autre drapeau. Sans aucun en-tête,
+    GET https://<hôte>:15132/machine-info rend 200, application/json;
+    charset=utf-8, 716 octets, qui s'ouvrent sur
+    {"gpudVersion":"v0.14.4","kernelVersion":"6.10.14-linuxkit","osImage":"Ubuntu 22.04.5 LTS","operatingSystem":"linux","bootID":
+    et portent "gpuInfo":{}, diskInfo et nicInfo — gpuDriverVersion,
+    cudaVersion et machineID y sont absents. GET /v1/states rend 200, 4996
+    octets, treize composants de containerd à tailscale, qui s'ouvrent sur
+    [{"component":"containerd","states":[{"time":"2026-12-01T08:38:21Z","component":"containerd","name":"containerd","health":"Healthy","reason":"containerd not installed"}]},
+    GET /healthz rend {"status":"ok","version":"v1"} (30 octets), une route
+    absente 404 page not found en text/plain, et une requête en clair sur le
+    port 400 « Client sent an HTTP request to an HTTPS server. ». Contrôles
+    négatifs sur la même release : lancée avec --listen-address
+    127.0.0.1:15132, elle n'écoute plus que sur la boucle locale du
+    conteneur et le port publié ne répond plus ; lancée avec --components
+    none, /machine-info reste servi mais GET /v1/states rend null — cette
+    instance-là n'est pas couverte. Les versions antérieures à la v0.14.4
+    n'ont pas été lancées.
+  impact: |
+    Un anonyme lit l'inventaire du nœud GPU. Sur la réplique, GET
+    /machine-info lui a rendu la version de GPUd, le noyau, l'image d'OS, le
+    nom d'hôte, le bootID, le modèle et le nombre de cœurs du CPU, la mémoire
+    totale, les disques (périphérique, taille, occupation, point de montage)
+    et les interfaces privées (nom, MAC, IP) ; sur un nœud NVIDIA, le même
+    objet porte selon api/v1/types.go le pilote, la version de CUDA, le
+    produit et la mémoire des GPU, le ClusterUUID de la fabric NVLink et le
+    ChassisSerial, et machineID, systemUUID, firmware quand ils existent. GET
+    /v1/states lui rend l'état de santé de chaque composant, avec reason,
+    error et extra_info — sur la réplique, la charge CPU, l'occupation de la
+    mémoire et les partitions. Le même routeur, sans garde, enregistre POST
+    /inject-fault, DELETE /v1/components, POST
+    /v1/health-states/set-healthy et GET /admin/config : leurs corps et leurs
+    effets n'ont été ni relus ni exercés.
+  remediation: |
+    Le serveur n'a aucune authentification à activer : lancer gpud run avec
+    --listen-address 127.0.0.1:15132 (ou l'adresse d'un réseau
+    d'administration), en l'ajoutant aux FLAGS de /etc/default/gpud pour une
+    installation par gpud up ; à défaut, filtrer le port 15132 au pare-feu de
+    l'hôte ou du groupe de sécurité, et ne l'exposer que derrière un reverse
+    proxy authentifiant. Le certificat auto-signé chiffre la connexion, il
+    n'authentifie pas l'appelant. Vérifier depuis l'extérieur que
+    https://<hôte>:15132/machine-info ne répond plus.
+  reference:
+    - https://github.com/leptonai/gpud
+    - https://github.com/leptonai/gpud/blob/main/pkg/server/handlers_machine_info.go
+    - https://github.com/leptonai/gpud/blob/main/pkg/server/server.go
+    - https://github.com/leptonai/gpud/blob/main/pkg/server/middleware.go
+    - https://github.com/leptonai/gpud/blob/main/pkg/server/handlers_components.go
+    - https://github.com/leptonai/gpud/blob/main/api/v1/types.go
+    - https://github.com/leptonai/gpud/blob/main/pkg/machine-info/machine_info.go
+    - https://github.com/leptonai/gpud/blob/main/pkg/config/default.go
+    - https://github.com/leptonai/gpud/blob/main/cmd/gpud/command/command.go
+    - https://github.com/leptonai/gpud/blob/main/pkg/gpud-manager/systemd/systemd.go
+    - https://github.com/leptonai/gpud/blob/main/docs/INTEGRATION.md
+  metadata:
+    max-request: 2
+    vendor: leptonai
+    product: gpud
+  tags: ai,ml,gpu,gpud,leptonai,telemetry,exposure,unauth,misconfig
+
+http:
+  # Deux lectures, toutes deux en GET, sans corps ni en-tête : /machine-info
+  # et /v1/states. La cible est l'URL HTTPS du démon, https://<hôte>:15132 :
+  # en clair, le serveur TLS de Go rend 400 et rien ne déclenche — et nuclei
+  # v3.6.2, donné un hôte:port nu, l'a interrogé en http://.
+  #
+  # GET /healthz n'est pas lu : {"status":"ok","version":"v1"} ne dit pas le
+  # produit. GET /metrics non plus : aucun nom de série n'en a été relevé.
+  # Rien d'autre n'est touché : POST /inject-fault, DELETE /v1/components et
+  # POST /v1/health-states/set-healthy écrivent dans l'état du démon, et GET
+  # /admin/config n'a pas été relu.
+  - method: GET
+    path:
+      - "{{BaseURL}}/machine-info"
+      - "{{BaseURL}}/v1/states"
+
+    # req-condition range les deux réponses dans body_1 et body_2 : c'est leur
+    # conjonction qui fait le constat.
+    req-condition: true
+
+    matchers:
+      - type: dsl
+        name: machine-info-and-states
+        condition: and
+        dsl:
+          # MachineInfo : gpudVersion est le premier champ et n'est jamais
+          # vide, gpuInfo est un objet même sans GPU — les deux seuls champs
+          # que le source garantit. gpuDriverVersion et machineID manquaient
+          # sur la réplique. L'ancrage écarte le document recopié sous une
+          # clé ou cité dans une page ; les \s* absorbent l'intermédiaire qui
+          # réindente. Le statut HTTP n'est pas lu.
+          - 'regex("^\\{\\s*\"gpudVersion\"\\s*:\\s*\"[^\"]+\"", trim_space(body_1)) && regex("\"gpuInfo\"\\s*:\\s*\\{", body_1)'
+
+          # GPUdComponentHealthStates : un tableau dont la première entrée
+          # s'ouvre sur component puis states. states vaut null pour un nom de
+          # composant que le registre ne rend plus ; un tableau vide ou null
+          # (--components none) ne passe pas.
+          - 'regex("^\\[\\s*\\{\\s*\"component\"\\s*:\\s*\"[^\"]+\"\\s*,\\s*\"states\"\\s*:\\s*(?:\\[|null)", trim_space(body_2))'
+
+    extractors:
+      # La version servie. Un seul extracteur, borné à body_1 : sous
+      # req-condition le moteur évalue les extracteurs contre chaque réponse.
+      - type: json
+        part: body_1
+        name: version
+        json:
+          - '.gpudVersion'
