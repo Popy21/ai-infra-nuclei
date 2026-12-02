@@ -60344,3 +60344,595 @@ def test_elizaos_matcher_compiles_and_fires_against_a_live_server():
             (200, LOCALAGI_AGENTS_BODY, "le tableau de bord de LocalAGI")):
         _, hits = scan(status, payload)
         assert hits == [], (why, status, payload[:120], hits)
+
+
+# --------------------------------------------------------------------------
+# FastGPT (labring/FastGPT) : GET /api/common/system/getInitData répond sans
+# session parce que le handler en fait une branche — authCert est appelé avec
+# « .then(() => true).catch(() => false) », donc l'échec d'authentification ne
+# rejette pas, il bascule sur une projection anonyme.
+#
+# Ce que cette section amarre, et qui ne se devine pas :
+#
+#   - rien n'a été relevé sur une instance : les corps sont composés depuis
+#     les sérialisations que le code impose, et le test des fixtures vérifie
+#     cette composition plutôt que de la plaider ;
+#   - l'enveloppe est celle de jsonRes, dont la branche de succès écrit
+#     littéralement « { code, statusText: '', message, data } » — quatre clés
+#     dans l'ordre d'un objet JavaScript, statusText vide, là où la branche
+#     d'erreur y écrit un nom de code ;
+#   - bufferId est bâti sur un gabarit littéral, préfixe « unAuth_v13_sso_ »
+#     puis l'énumération exacte de ssoVersion (unavailable / 1 / 0), puis la
+#     version de la configuration ; le '0' est le cas communautaire, puisque
+#     getSsoConfigured rend false quand PRO_URL n'est pas posé ;
+#   - la queue de ce bufferId ne peut pas être vide — getClientConfig la
+#     construit par un gabarit littéral — donc la branche « : '' » du handler
+#     est inatteignable sur cette lignée ; ce qui change, c'est le nombre du
+#     gabarit, d'où le repli du matcher ;
+#   - systemVersion est le piège : la spec le déclare au premier niveau avec
+#     l'exemple '4.16.0', mais le handler ne le rend que sous
+#     « if (isAuthenticated) » — un matcher posé sur lui ne déclencherait
+#     jamais ;
+#   - l'ordre des clés dans feConfigs n'est pas celui de la liste blanche du
+#     handler : la réponse repasse par GetSystemInitDataResponseSchema, donc
+#     le matcher ne doit dépendre d'aucun ordre à l'intérieur de feConfigs ;
+#   - register_method ne dit plus si l'inscription est ouverte : le champ est
+#     « deprecated: true » et le handler le réduit à [] ou ["sync"], ce qui
+#     sépare ce constat de open-webui-signup-enabled et de
+#     librechat-open-registration.
+
+FASTGPT_TEMPLATE = os.path.join(TEMPLATES_DIR, "exposure",
+                                "fastgpt-init-data-exposed.yaml")
+
+FASTGPT_INIT_DATA_ROUTE = "/api/common/system/getInitData"
+
+# systemInstanceConfig.getClientConfig() : « v_${getInstanceConfigVersionTag()}
+# _license_${getLicenseStatus(...)}_frontend_${sha256(JSON.stringify(feConfigs))
+# .slice(0, 16)} ». Le tag vaut '0' à défaut, et l'état de licence d'une
+# instance communautaire est 'inactive' (parseTimeFields(undefined) est
+# falsy).
+FASTGPT_SYSTEM_INIT_BUFFER_ID = "v_0_license_inactive_frontend_3f2a1c9b4d8e7f60"
+
+# Les trois valeurs que ssoVersion peut prendre, dans l'ordre où le handler
+# les écrit : « ssoConfigured === undefined ? 'unavailable' : ssoConfigured ?
+# '1' : '0' ».
+FASTGPT_SSO_VERSIONS = ("unavailable", "1", "0")
+
+# La liste blanche anonyme, dans l'ordre des quatre blocs que le handler
+# assemble par « { ...commonConfig, ...loginConfig, ...uploadConfig,
+# ...chatConfig } ».
+FASTGPT_WHITELIST_FIELDS = (
+    "systemTitle", "systemDescription", "favicon", "scripts", "isPlus",
+    "docUrl",
+    "login_method", "register_method", "find_password_method",
+    "loginGuideDocUrl", "chineseRedirectUrl", "wecomLoginAutoRedirect", "sso",
+    "oauth",
+    "limit",
+    "show_compliance_copywriting", "enable_team_model",
+)
+
+
+def fastgpt_fe_configs(order=FASTGPT_WHITELIST_FIELDS, **overrides):
+    """
+    La projection anonyme d'une instance communautaire, champ par champ tel
+    que buildSystemFrontendConfig le calcule : isPlus à false
+    (isLicenseActive(undefined)), login_method vide (« isPlus && teamMode !==
+    'sync' ? authMethods.login_method : [] »), register_method vide
+    (« effectiveTeamMode === 'sync' ? ['sync'] : [] »), favicon rabattu sur
+    « instanceConfig?.site?.favicon || '/favicon.ico' » et sso toujours posé
+    (« feConfigs.sso = { ...feConfigs.sso, enabled: ... } »).
+
+    `order` existe parce que la réponse repasse par le Schema : l'ordre des
+    clés sur le fil n'est pas celui de la liste blanche, et aucun des deux ne
+    doit compter.
+    """
+    values = {
+        "systemTitle": "Support RAG",
+        "systemDescription": "base de connaissances interne",
+        "favicon": "/favicon.ico",
+        "isPlus": False,
+        "docUrl": "https://doc.fastgpt.io",
+        "login_method": [],
+        "register_method": [],
+        "find_password_method": [],
+        "wecomLoginAutoRedirect": False,
+        "sso": {"enabled": False},
+        "limit": {"uploadFileMaxAmount": 1000, "uploadFileMaxSize": 1000},
+        "show_compliance_copywriting": False,
+        "enable_team_model": False,
+    }
+    values.update(overrides)
+    return {key: values[key] for key in order if key in values}
+
+
+def fastgpt_envelope(data, code=200, status_text="", message="", indent=None):
+    """
+    L'enveloppe de jsonRes, branche de succès : « res.status(code).json({
+    code, statusText: '', message: ..., data }) » — un objet JavaScript, donc
+    quatre clés dans l'ordre d'écriture, et une sérialisation compacte que
+    `indent` permet de défaire comme le ferait un intermédiaire.
+    """
+    document = {"code": code, "statusText": status_text, "message": message,
+                "data": data}
+    if indent is not None:
+        return json.dumps(document, indent=indent, ensure_ascii=False)
+    return json.dumps(document, separators=(",", ":"), ensure_ascii=False)
+
+
+def fastgpt_init_data(sso_version="0", buffer_tail=FASTGPT_SYSTEM_INIT_BUFFER_ID,
+                      prefix="unAuth_v13_sso_", fe_configs=None, indent=None,
+                      **envelope):
+    """La réponse anonyme entière, bufferId bâti comme le gabarit du handler."""
+    buffer_id = "%s%s_%s" % (prefix, sso_version, buffer_tail) if buffer_tail else ""
+    data = {"bufferId": buffer_id,
+            "feConfigs": fastgpt_fe_configs() if fe_configs is None else fe_configs}
+    return fastgpt_envelope(data, indent=indent, **envelope)
+
+
+# L'instance communautaire : PRO_URL absent, donc getSsoConfigured rend false
+# et ssoVersion vaut '0'.
+FASTGPT_COMMUNITY_BODY = fastgpt_init_data()
+
+# Une instance Pro dont le SSO est déclaré : ssoVersion '1', isPlus vrai et des
+# canaux de connexion réellement ouverts.
+FASTGPT_PRO_SSO_BODY = fastgpt_init_data(
+    sso_version="1",
+    fe_configs=fastgpt_fe_configs(
+        isPlus=True, login_method=["email", "phone"],
+        find_password_method=["email"],
+        sso={"title": "SSO entreprise", "enabled": True},
+        oauth={"github": "Iv1.0123456789abcdef", "wecom": True}))
+
+# Pro injoignable : getSsoConfigured lève, le handler rabat sur
+# « .catch(() => undefined) » et ssoVersion vaut 'unavailable'.
+FASTGPT_SSO_UNAVAILABLE_BODY = fastgpt_init_data(sso_version="unavailable")
+
+# Le même corps réindenté par un intermédiaire, et le même avec les clés de
+# feConfigs dans l'ordre du Schema plutôt que dans celui de la liste blanche —
+# c'est l'ordre qui arrive réellement sur le fil.
+FASTGPT_REINDENTED_BODY = fastgpt_init_data(indent=2)
+FASTGPT_SCHEMA_ORDER_FIELDS = (
+    "isPlus", "register_method", "login_method", "find_password_method",
+    "chineseRedirectUrl", "show_compliance_copywriting",
+    "wecomLoginAutoRedirect", "enable_team_model", "docUrl",
+    "loginGuideDocUrl", "systemTitle", "systemDescription", "scripts",
+    "favicon", "sso", "oauth", "limit",
+)
+FASTGPT_SCHEMA_ORDER_BODY = fastgpt_init_data(
+    fe_configs=fastgpt_fe_configs(order=FASTGPT_SCHEMA_ORDER_FIELDS))
+
+# Les deux cas que le repli du matcher doit couvrir : une lignée dont le
+# nombre du gabarit n'est pas 13, et la branche « : '' » du handler, écrite
+# dans le code mais inatteignable tant que getClientConfig construit la
+# version par un gabarit littéral.
+FASTGPT_OLDER_PREFIX_BODY = fastgpt_init_data(prefix="unAuth_v12_sso_")
+FASTGPT_EMPTY_BUFFER_ID_BODY = fastgpt_init_data(buffer_tail="")
+
+# La réponse courte : le client a renvoyé le bufferId que l'instance venait de
+# lui donner, « if (bufferId && unAuthBufferId === bufferId) » est vrai et
+# feConfigs n'est pas rendu. Le template n'envoie pas ce paramètre, et sans
+# configuration il n'y a pas de constat.
+FASTGPT_SHORT_BODY = fastgpt_envelope(
+    {"bufferId": "unAuth_v13_sso_0_%s" % FASTGPT_SYSTEM_INIT_BUFFER_ID})
+
+# La branche authentifiée, celle que le template ne peut pas obtenir : le
+# bufferId y est nu — « bufferId: runtimeSnapshot.systemInitBufferId » — et
+# c'est la seule à rendre systemVersion.
+FASTGPT_AUTHENTICATED_BODY = fastgpt_envelope({
+    "bufferId": FASTGPT_SYSTEM_INIT_BUFFER_ID,
+    "feConfigs": fastgpt_fe_configs(isPlus=True, show_git=True,
+                                    order=FASTGPT_WHITELIST_FIELDS + ("show_git",)),
+    "systemVersion": "4.16.0"})
+
+# Le 403 de checkCsrf, qui écrit un statusText non vide, et un 500 de la
+# branche d'erreur de jsonRes : deux corps du même produit, sur la même
+# enveloppe, qui ne portent aucune configuration.
+FASTGPT_CSRF_FORBIDDEN_BODY = json.dumps(
+    {"code": 403, "statusText": "csrf_invalid",
+     "message": "Missing fastgpt-web-request header", "data": None},
+    separators=(",", ":"))
+FASTGPT_ERROR_BODY = json.dumps(
+    {"code": 500, "statusText": "error", "message": "Internal server error",
+     "data": None}, separators=(",", ":"))
+
+# L'enveloppe de succès sans rien de FastGPT dedans : c'est le format que
+# toutes les routes du produit partagent, et le format le plus répandu qui
+# soit.
+FASTGPT_GENERIC_ENVELOPE_BODY = fastgpt_envelope({"id": "abc123"})
+
+# La projection anonyme privée d'un de ses deux ancrages généraux.
+FASTGPT_WITHOUT_IS_PLUS_BODY = fastgpt_init_data(
+    fe_configs=fastgpt_fe_configs(
+        order=tuple(f for f in FASTGPT_WHITELIST_FIELDS if f != "isPlus")))
+FASTGPT_WITHOUT_FE_CONFIGS_KEY_BODY = fastgpt_envelope({
+    "bufferId": "unAuth_v13_sso_0_%s" % FASTGPT_SYSTEM_INIT_BUFFER_ID,
+    "config": fastgpt_fe_configs()})
+
+# La charge utile entière, recopiée sous une clé par une supervision, ou citée
+# dans une page.
+FASTGPT_QUOTED_BODY = '{"fastgpt":%s,"checked_at":0}' % FASTGPT_COMMUNITY_BODY
+FASTGPT_QUOTED_IN_HTML_BODY = (
+    "<html><body><pre>%s</pre></body></html>" % FASTGPT_COMMUNITY_BODY)
+
+
+def fastgpt_block():
+    doc = load(FASTGPT_TEMPLATE)
+    blocks = [b for b in (doc.get("http") or [])
+              if "{{BaseURL}}%s" % FASTGPT_INIT_DATA_ROUTE in (b.get("path") or [])]
+    assert blocks, "le template n'interroge pas GET %s" % FASTGPT_INIT_DATA_ROUTE
+    return blocks[0]
+
+
+def fastgpt_matcher():
+    found = [m for m in fastgpt_block().get("matchers") or []
+             if m.get("name") == "init-data"]
+    assert len(found) == 1, "matcher 'init-data' absent ou en double"
+    return found[0]
+
+
+def fastgpt_fires(status, body):
+    """Un bloc, une requête : `body` est la réponse que le moteur juge."""
+    return dsl_matcher_hits(fastgpt_matcher(), [(status, body)])
+
+
+def test_fastgpt_fixtures_follow_the_serialisations_the_source_imposes():
+    """
+    Rien n'a été relevé sur une instance : les corps sont composés. Ce test
+    est le prix de cette composition — il vérifie que chaque fixture a bien la
+    forme que le code impose, sans quoi les verdicts qui suivent ne diraient
+    rien du serveur réel.
+    """
+    for body in (FASTGPT_COMMUNITY_BODY, FASTGPT_PRO_SSO_BODY,
+                 FASTGPT_SSO_UNAVAILABLE_BODY, FASTGPT_SCHEMA_ORDER_BODY,
+                 FASTGPT_OLDER_PREFIX_BODY, FASTGPT_EMPTY_BUFFER_ID_BODY,
+                 FASTGPT_SHORT_BODY, FASTGPT_AUTHENTICATED_BODY):
+        document = json.loads(body)
+        assert list(document) == ["code", "statusText", "message", "data"], (
+            "jsonRes écrit « { code, statusText: '', message, data } » : un "
+            "objet JavaScript, donc ces quatre clés dans cet ordre"
+        )
+        assert document["code"] == 200 and document["statusText"] == ""
+        assert document["message"] == "", (
+            "createApiEntry appelle jsonRes sans message, et son défaut est "
+            "la chaîne vide"
+        )
+
+    for sso_version, body in (("0", FASTGPT_COMMUNITY_BODY),
+                              ("1", FASTGPT_PRO_SSO_BODY),
+                              ("unavailable", FASTGPT_SSO_UNAVAILABLE_BODY)):
+        assert sso_version in FASTGPT_SSO_VERSIONS
+        assert json.loads(body)["data"]["bufferId"] == (
+            "unAuth_v13_sso_%s_%s" % (sso_version, FASTGPT_SYSTEM_INIT_BUFFER_ID)), (
+            "le gabarit littéral du handler : « `unAuth_v13_sso_${ssoVersion}"
+            "_${runtimeSnapshot.systemInitBufferId}` »"
+        )
+
+    assert json.loads(FASTGPT_EMPTY_BUFFER_ID_BODY)["data"]["bufferId"] == "", (
+        "la branche « : '' » du handler, quand systemInitBufferId est vide"
+    )
+    assert "systemVersion" not in json.loads(FASTGPT_COMMUNITY_BODY)["data"], (
+        "systemVersion n'est rendu que sous « if (isAuthenticated) » : un "
+        "anonyme ne le reçoit jamais"
+    )
+    assert json.loads(FASTGPT_AUTHENTICATED_BODY)["data"]["systemVersion"] == "4.16.0", (
+        "la branche authentifiée le rend, avec l'exemple de la spec"
+    )
+
+    anonymous = json.loads(FASTGPT_COMMUNITY_BODY)["data"]["feConfigs"]
+    assert set(anonymous) <= set(FASTGPT_WHITELIST_FIELDS), (
+        "la projection anonyme ne peut porter que les quatre blocs que le "
+        f"handler assemble — {sorted(set(anonymous) - set(FASTGPT_WHITELIST_FIELDS))}"
+    )
+    assert anonymous["isPlus"] is False, (
+        "isLicenseActive(undefined) est faux : sans PRO_URL, licenseData est "
+        "undefined et getLicenseStatus rend 'inactive'"
+    )
+    assert anonymous["favicon"] == "/favicon.ico", (
+        "« instanceConfig?.site?.favicon || '/favicon.ico' »")
+    assert list(anonymous["limit"]) == ["uploadFileMaxAmount", "uploadFileMaxSize"], (
+        "uploadConfig ne recopie que ces deux limites")
+    for field in ("login_method", "register_method", "find_password_method"):
+        assert isinstance(anonymous[field], list), (
+            f"buildAuthMethodProjection rend des tableaux — {field}")
+
+    for body in (FASTGPT_COMMUNITY_BODY, FASTGPT_PRO_SSO_BODY):
+        register_method = json.loads(body)["data"]["feConfigs"]["register_method"]
+        assert register_method in ([], ["sync"]), (
+            "« const deprecatedRegisterMethod: 'sync'[] = effectiveTeamMode "
+            "=== 'sync' ? ['sync'] : [] » — le champ ne peut valoir que ces "
+            f"deux formes, jamais ['email'] ni ['phone'] — {register_method}"
+        )
+
+    assert json.loads(FASTGPT_SCHEMA_ORDER_BODY) == json.loads(
+        FASTGPT_COMMUNITY_BODY), (
+        "les deux ordres doivent porter le même document, sinon la "
+        "comparaison d'ordre ne compare pas deux écritures de la même réponse"
+    )
+    assert FASTGPT_SCHEMA_ORDER_BODY != FASTGPT_COMMUNITY_BODY, (
+        "l'ordre des clés de feConfigs doit réellement différer entre les "
+        "deux fixtures"
+    )
+    assert "feConfigs" not in json.loads(FASTGPT_SHORT_BODY)["data"], (
+        "la réponse courte ne rend que le bufferId")
+
+    assert json.loads(FASTGPT_CSRF_FORBIDDEN_BODY)["statusText"] == "csrf_invalid"
+    assert json.loads(FASTGPT_REINDENTED_BODY) == json.loads(FASTGPT_COMMUNITY_BODY)
+    assert FASTGPT_REINDENTED_BODY != FASTGPT_COMMUNITY_BODY
+
+
+def test_fastgpt_probe_reads_the_public_init_data_and_nothing_else():
+    doc = load(FASTGPT_TEMPLATE)
+    assert request_routes(doc) == {("GET", FASTGPT_INIT_DATA_ROUTE)}, (
+        "le template ne lit que la route d'initialisation : le même produit "
+        "sert la connexion et la création de compte, et un constat de "
+        "configuration n'a pas à les toucher"
+    )
+    assert len(doc["http"]) == 1
+    block = fastgpt_block()
+    assert block.get("path") == ["{{BaseURL}}%s" % FASTGPT_INIT_DATA_ROUTE], (
+        "un seul chemin, sans paramètre de requête : un bufferId qui "
+        "coïnciderait avec celui de l'instance ferait rendre la réponse "
+        "courte, « { bufferId, ...(includeSubPlans && { subPlans }) } », sans "
+        f"feConfigs du tout — {block.get('path')}"
+    )
+    assert str(block.get("method", "GET")).upper() == "GET"
+    assert not block.get("body") and not block.get("raw"), (
+        "aucune requête ne porte de corps")
+    assert not block.get("headers"), (
+        "aucun en-tête : checkCsrf ne vise que les requêtes qui portent déjà "
+        "le cookie fastgpt_token, et c'est l'accès anonyme qui est constaté"
+    )
+    assert not block.get("req-condition"), "une seule requête"
+
+    info = doc["info"]
+    meta = info.get("metadata") or {}
+    assert meta.get("max-request") == 1
+    assert meta.get("vendor") == "labring"
+    assert meta.get("product") == "fastgpt"
+    assert info["severity"] == "medium"
+
+    description = re.sub(r"\s+", " ", info["description"])
+    for quote in (
+            "const isAuthenticated = await authCert({ req, authToken: true })"
+            ".then(() => true).catch(() => false);",
+            "if (isAuthenticated) return config;",
+            "return { ...commonConfig, ...loginConfig, ...uploadConfig, "
+            "...chatConfig };",
+            "export default NextAPI(handler);",
+            "response = await handler(req, res);",
+            "await jsonRes(res, { code: 200, data: response });",
+            "res.status(code).json({ code, statusText: '', message: "
+            "translateApiMessage(replaceSensitiveText(message), res), data })",
+            "hasCookie(getHeader(req.headers, 'cookie'), 'fastgpt_token')",
+            "const method = req.method?.toUpperCase() || '';",
+            "Route: GET /api/common/system/getInitData"):
+        assert quote in description, (
+            f"ce qui fonde le défaut est relevé à la source — {quote}")
+    for marker in ("unAuth_v13_sso_", "3000:3000", "HOSTNAME: 0.0.0.0",
+                   "NEXT_PUBLIC_BASE_URL", "unavailable", "systemVersion",
+                   "4.16.0", "includeSubPlans"):
+        assert marker in description, (
+            f"ce qui décide de la forme du matcher — {marker}")
+    assert "Rien n'a été relevé sur une instance" in description, (
+        "le template dit où s'arrête ce qui a été vérifié : le constat est lu "
+        "dans le code, les corps sont composés"
+    )
+
+    impact = re.sub(r"\s+", " ", info["impact"])
+    for marker in ("systemTitle", "isPlus", "login_method", "oauth", "scripts",
+                   "uploadFileMaxAmount", "deprecated: true",
+                   "open-webui-signup-enabled", "librechat-open-registration"):
+        assert marker in impact, f"l'impact relevé dans le code — {marker}"
+    assert "n'annonce aucune auto-inscription ouverte" in impact, (
+        "register_method est déprécié et réduit à [] ou ['sync'] : l'impact "
+        "ne doit pas emprunter la conclusion des templates d'inscription "
+        "ouverte"
+    )
+
+    remediation = re.sub(r"\s+", " ", info["remediation"])
+    assert "port 3000" in remediation
+    assert "reverse proxy" in remediation
+
+
+def test_fastgpt_matcher_rests_on_the_anonymous_projection_not_on_the_status():
+    block = fastgpt_block()
+    matchers = block.get("matchers") or []
+    assert [m.get("type") for m in matchers] == ["dsl"], (
+        "aucun matcher de statut : jsonRes est appelé avec « code: 200 » en "
+        "dur depuis createApiEntry, donc l'exiger n'écarterait rien, et un "
+        "intermédiaire peut rendre 200 sur tout"
+    )
+    matcher = fastgpt_matcher()
+    assert matcher.get("condition") == "and", (
+        "les trois expressions doivent passer : l'enveloppe est celle de "
+        "toutes les routes du produit, et aucun des deux ancrages généraux ne "
+        "nomme FastGPT à lui seul"
+    )
+    expressions = matcher.get("dsl") or []
+    assert len(expressions) == 3
+    assert not any("status_code" in e or "header" in e for e in expressions)
+    joined = " ".join(expressions)
+    assert "systemVersion" not in joined, (
+        "systemVersion n'est rendu que sous « if (isAuthenticated) » : un "
+        "matcher posé sur lui ne déclencherait jamais, malgré l'exemple "
+        "'4.16.0' que la spec lui donne au premier niveau"
+    )
+    assert "subPlans" not in joined, (
+        "subPlans n'arrive qu'avec includeSubPlans, que le template n'envoie "
+        "pas"
+    )
+    for key in ("unAuth_v13_sso_", "(?:unavailable|1|0)", '(?:unAuth_|\\")',
+                '\\"feConfigs\\"', '\\"isPlus\\"', '\\"login_method\\"',
+                '\\"register_method\\"', '\\"find_password_method\\"'):
+        assert key in joined, f"le matcher perd {key}"
+
+    for status, body, why in (
+        (200, FASTGPT_COMMUNITY_BODY, "l'instance communautaire"),
+        (200, FASTGPT_PRO_SSO_BODY, "une instance Pro avec SSO"),
+        (200, FASTGPT_SSO_UNAVAILABLE_BODY, "Pro injoignable"),
+        (200, FASTGPT_REINDENTED_BODY, "le corps réindenté"),
+        (200, FASTGPT_SCHEMA_ORDER_BODY,
+         "les clés de feConfigs dans l'ordre du Schema"),
+        (200, FASTGPT_OLDER_PREFIX_BODY, "un gabarit de bufferId antérieur"),
+        (200, FASTGPT_EMPTY_BUFFER_ID_BODY, "un bufferId vide"),
+        (500, FASTGPT_COMMUNITY_BODY, "un autre statut"),
+    ):
+        assert fastgpt_fires(status, body), (
+            f"le template ne reconnaît pas {why}")
+
+    for status, body, why in (
+        (200, FASTGPT_SHORT_BODY, "la réponse courte, sans configuration"),
+        (200, FASTGPT_AUTHENTICATED_BODY, "la branche authentifiée"),
+        (403, FASTGPT_CSRF_FORBIDDEN_BODY, "le 403 de checkCsrf"),
+        (500, FASTGPT_ERROR_BODY, "la branche d'erreur de jsonRes"),
+        (200, FASTGPT_GENERIC_ENVELOPE_BODY, "la seule enveloppe de succès"),
+        (200, FASTGPT_WITHOUT_IS_PLUS_BODY, "une projection sans isPlus"),
+        (200, FASTGPT_WITHOUT_FE_CONFIGS_KEY_BODY,
+         "un bufferId sans la clé feConfigs"),
+        (200, FASTGPT_QUOTED_BODY, "la réponse recopiée sous une clé"),
+        (200, FASTGPT_QUOTED_IN_HTML_BODY, "une page qui cite la réponse"),
+        (200, "", "un corps vide"),
+    ):
+        assert not fastgpt_fires(status, body), (
+            f"le template conclut sur {why}")
+
+
+def test_fastgpt_and_the_other_public_config_routes_of_the_pack_stay_apart():
+    """
+    Le pack lit déjà deux configurations publiques servies pour la page de
+    connexion — Open WebUI et LibreChat sur /api/config — et une troisième qui
+    annonce l'inscription, RAGFlow. Aucune n'écrit un bufferId préfixé ni le
+    trio login_method / register_method / find_password_method sous un
+    feConfigs, et aucune ne lit le document de FastGPT.
+    """
+    for body, product in (
+            (OPENWEBUI_CONFIG_SIGNUP_OPEN_BODY, "Open WebUI"),
+            (OPENWEBUI_ONBOARDING_BODY, "Open WebUI sur une base vide"),
+            (LIBRECHAT_CONFIG_REGISTRATION_OPEN_BODY, "LibreChat"),
+            (LIBRECHAT_FULLY_CONFIGURED_OPEN_BODY, "LibreChat tout configuré"),
+            (RAGFLOW_CONFIG_BODY, "RAGFlow"),
+            (OTHER_APP_CONFIG_BODY, "une application quelconque")):
+        assert not fastgpt_fires(200, body), (
+            f"le template lit le document de {product} comme celui de FastGPT")
+
+    for body, why in ((FASTGPT_COMMUNITY_BODY, "l'instance communautaire"),
+                      (FASTGPT_PRO_SSO_BODY, "une instance Pro avec SSO")):
+        for other_block, product in ((openwebui_config_block(), "Open WebUI"),
+                                     (librechat_config_block(), "LibreChat")):
+            body_matchers = [m for m in (other_block.get("matchers") or [])
+                             if m.get("part") == "body"]
+            assert body_matchers, f"aucun matcher de corps côté {product}"
+            assert not all(body_matcher_hits(m, body) for m in body_matchers), (
+                f"le template {product} déclenche sur FastGPT — {why}")
+        assert not ragflow_fires(body), (
+            f"le template RAGFlow déclenche sur FastGPT — {why}")
+
+
+def test_fastgpt_extractors_report_the_published_configuration():
+    extractors = fastgpt_block().get("extractors") or []
+    assert [e.get("type") for e in extractors] == ["json"] * 4
+    by_name = {e.get("name"): e.get("json") for e in extractors}
+    assert by_name == {
+        "buffer_id": [".data.bufferId // empty"],
+        "instance": [".data.feConfigs.systemTitle // empty"],
+        "description": [".data.feConfigs.systemDescription // empty"],
+        "login_method": [".data.feConfigs.login_method[]? | strings"],
+    }, (
+        "l'identifiant de cache (qui porte l'état SSO, la révision de la "
+        "configuration et l'état de la licence), le nom et la description de "
+        "l'instance, et les canaux de connexion réellement ouverts — "
+        f"{by_name}"
+    )
+    assert not any("register_method" in str(e.get("json")) for e in extractors), (
+        "register_method est déprécié et réduit à [] ou ['sync'] : le "
+        "remonter ferait croire à une politique d'inscription qu'il ne décrit "
+        "plus"
+    )
+
+
+@pytest.mark.skipif(shutil.which("nuclei") is None, reason="nuclei absent")
+def test_fastgpt_matcher_compiles_and_fires_against_a_live_server():
+    """
+    `fastgpt_fires` rejoue le matcher en Python : seul un scan contre un vrai
+    serveur dit que le lexer de nuclei lit les motifs pareil, que le moteur
+    n'émet qu'un GET sans cookie ni paramètre de requête, et ce que les
+    extracteurs rendent.
+    """
+    def scan(status, payload):
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                seen.append((self.command, self.path,
+                             self.headers.get("Cookie"),
+                             self.headers.get("Authorization")))
+                if (self.command == "GET"
+                        and self.path == FASTGPT_INIT_DATA_ROUTE):
+                    self.reply(status, payload)
+                else:
+                    self.reply(404, FASTGPT_ERROR_BODY)
+
+            # Toute autre méthode est consignée : le template n'en émet pas.
+            do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = do_GET
+            do_OPTIONS = do_GET
+
+            def reply(self, code, body):
+                data = body.encode("utf-8")
+                self.send_response(code)
+                ctype = ("application/json" if body.startswith("{")
+                         else "text/html; charset=utf-8")
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            r = subprocess.run(
+                ["nuclei", "-t", FASTGPT_TEMPLATE,
+                 "-u", "http://127.0.0.1:%d" % server.server_port,
+                 "-duc", "-auth=false", "-jsonl", "-silent"],
+                capture_output=True, text=True, timeout=90,
+                stdin=subprocess.DEVNULL,
+            )
+        finally:
+            server.shutdown()
+        assert r.returncode == 0, r.stdout + r.stderr
+        lines = [json.loads(line) for line in r.stdout.splitlines()
+                 if line.strip()]
+        assert {item.get("template-id") for item in lines} <= {
+            "fastgpt-init-data-exposed"}, r.stdout + r.stderr
+        return seen, [(item.get("matcher-name"),
+                       sorted(item.get("extracted-results") or []))
+                      for item in lines]
+
+    seen, hits = scan(200, FASTGPT_PRO_SSO_BODY)
+    assert seen == [("GET", FASTGPT_INIT_DATA_ROUTE, None, None)], (
+        f"un GET, sans cookie ni paramètre de requête — {seen}")
+    configs = json.loads(FASTGPT_PRO_SSO_BODY)["data"]["feConfigs"]
+    assert hits == [("init-data", sorted(
+        [json.loads(FASTGPT_PRO_SSO_BODY)["data"]["bufferId"],
+         configs["systemTitle"], configs["systemDescription"]]
+        + configs["login_method"]))], hits
+
+    for payload, why in ((FASTGPT_COMMUNITY_BODY, "l'instance communautaire"),
+                         (FASTGPT_EMPTY_BUFFER_ID_BODY, "un bufferId vide"),
+                         (FASTGPT_OLDER_PREFIX_BODY, "un gabarit antérieur")):
+        _, hits = scan(200, payload)
+        assert len(hits) == 1 and hits[0][0] == "init-data", (why, hits)
+
+    for status, payload, why in (
+            (200, FASTGPT_SHORT_BODY, "la réponse courte"),
+            (200, FASTGPT_AUTHENTICATED_BODY, "la branche authentifiée"),
+            (403, FASTGPT_CSRF_FORBIDDEN_BODY, "le 403 de checkCsrf"),
+            (200, FASTGPT_QUOTED_BODY, "la réponse recopiée sous une clé"),
+            (200, OPENWEBUI_CONFIG_SIGNUP_OPEN_BODY, "Open WebUI")):
+        _, hits = scan(status, payload)
+        assert hits == [], (why, status, payload[:120], hits)

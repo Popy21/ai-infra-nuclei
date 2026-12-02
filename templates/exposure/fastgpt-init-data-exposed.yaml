@@ -1,0 +1,265 @@
+id: fastgpt-init-data-exposed
+
+info:
+  name: FastGPT - Unauthenticated Frontend Configuration Exposure via getInitData
+  author: popy21
+  severity: medium
+  description: |
+    FastGPT (labring/FastGPT, « FastGPT is a knowledge-based platform built on
+    the LLMs, offers a comprehensive suite of out-of-the-box capabilities »)
+    sert sa console par une application Next.js dont le compose officiel
+    publie le port 3000 sur toutes les interfaces : « # - FastGPT 端口映射为
+    3000:3000 », « ports: - 3000:3000 » et « HOSTNAME: 0.0.0.0 » dans
+    deploy/version/main/docker-compose.template.yml. Aucun préfixe de chemin
+    n'est posé par défaut — projects/app/next.config.ts écrit « basePath:
+    webEnv.NEXT_PUBLIC_BASE_URL || undefined » — donc les routes d'API
+    répondent à la racine du port publié.
+    GET /api/common/system/getInitData répond sans session, et ce n'est pas un
+    oubli de garde : c'est une branche. Le handler
+    (projects/app/src/pages/api/common/system/getInitData.ts) écrit « const
+    isAuthenticated = await authCert({ req, authToken: true }).then(() =>
+    true).catch(() => false); » — l'échec d'authentification ne rejette pas, il
+    rend false. Le reste du handler s'exécute, et la projection des réglages se
+    sépare en deux : « if (isAuthenticated) return config; » rend la
+    configuration complète, puis la liste blanche anonyme est assemblée par
+    « return { ...commonConfig, ...loginConfig, ...uploadConfig,
+    ...chatConfig }; ». Ces quatre blocs sont écrits juste au-dessus et disent
+    exactement ce qu'un anonyme reçoit : commonConfig porte systemTitle,
+    systemDescription, favicon, scripts, isPlus et docUrl ; loginConfig porte
+    login_method, register_method, find_password_method, loginGuideDocUrl,
+    chineseRedirectUrl, wecomLoginAutoRedirect, sso et oauth ; uploadConfig
+    porte « limit: config.limit && { uploadFileMaxAmount, uploadFileMaxSize } » ;
+    chatConfig porte show_compliance_copywriting et enable_team_model.
+    Rien, en amont du handler, ne demande d'identité. « export default
+    NextAPI(handler); » passe par projects/app/src/service/middleware/entry.ts,
+    qui n'enchaîne que deux étapes — « await withNextCors({ req, res,
+    allowedOrigins }); » puis un CSRF optionnel — avant de déléguer à
+    createApiEntry (packages/service/common/http/entry.ts), dont la ligne
+    utile est « response = await handler(req, res); » suivie de « const
+    jsonResponse = await jsonRes(res, { code: 200, data: response }); ». Le
+    CSRF lui-même ne peut pas refuser un anonyme : checkCsrf
+    (packages/next/middle/csrf.ts) sort immédiatement quand
+    « !shouldValidateWebRequest({ headers: req.headers }) », et
+    shouldValidateWebRequest vaut « hasCookie(getHeader(req.headers, 'cookie'),
+    'fastgpt_token') » — il ne vise que les requêtes qui portent déjà le cookie
+    de session. La méthode n'est pas filtrée non plus : req.method n'est lu que
+    pour le journal, « const method = req.method?.toUpperCase() || ''; », donc
+    le GET est servi.
+    L'enveloppe est celle de jsonRes (packages/service/common/response/index.ts),
+    branche de succès : « res.status(code).json({ code, statusText: '',
+    message: translateApiMessage(replaceSensitiveText(message), res), data })
+    » — quatre clés dans cet ordre, statusText littéralement vide et message
+    vide puisque jsonRes est appelé sans. Le corps anonyme a donc la forme
+    {"code":200,"statusText":"","message":"","data":{"bufferId":"unAuth_v13_sso_0_v_0_license_inactive_frontend_<16 hex>","feConfigs":{…}}}.
+    bufferId est bâti sur un gabarit littéral : « const unAuthBufferId =
+    runtimeSnapshot.systemInitBufferId ? `unAuth_v13_sso_${ssoVersion}_${runtimeSnapshot.systemInitBufferId}` : ''; »,
+    où ssoVersion vaut « ssoConfigured === undefined ? 'unavailable' :
+    ssoConfigured ? '1' : '0' ». Le '0' est le cas de l'édition communautaire :
+    getSsoConfigured (packages/service/common/system/sso.ts) rend false quand
+    PRO_URL n'est pas configuré (« if (!FastGPTProUrl) { return false; } »),
+    '1' quand Pro déclare un service SSO, et 'unavailable' quand la fonction
+    lève et que le handler rabat sur « .catch(() => undefined) ». La spécification
+    du dépôt le confirme de son côté : packages/global/openapi/common/system/api.ts
+    déclare « Route: GET /api/common/system/getInitData » et décrit bufferId par
+    « 当前系统配置缓存标识；未登录时以 unAuth_v13_sso_ 开头，包含 SSO 能力状态 ».
+    La queue du bufferId n'est jamais vide en pratique :
+    systemInstanceConfig.getClientConfig() rend « version:
+    `v_${getInstanceConfigVersionTag()}_license_${getLicenseStatus(snapshot.license.data)}_frontend_${createHash('sha256').update(JSON.stringify(feConfigs)).digest('hex').slice(0, 16)}` »,
+    un gabarit littéral que rien ne peut réduire à la chaîne vide —
+    getInstanceConfigVersionTag rend « ?? '0' » à défaut. La branche
+    « : '' », qui ferait disparaître le préfixe, est donc inatteignable sur
+    cette lignée ; ce qui change bel et bien d'une version à l'autre, c'est le
+    nombre du gabarit — « v13 » aujourd'hui — d'où le repli du matcher sur le
+    vocabulaire de la liste blanche plutôt que sur ce seul littéral.
+    Pièges relevés, et c'est pour eux que le matcher est écrit comme il l'est.
+    systemVersion n'est rendu que dans la branche authentifiée
+    (« systemVersion: runtimeSnapshot.systemVersion », trois fois, toutes sous
+    « if (isAuthenticated) ») : la spec le déclare au premier niveau avec
+    l'exemple '4.16.0' et la description « FastGPT 系统版本 », mais un anonyme ne
+    le reçoit jamais — en faire un matcher raterait tout. subPlans n'arrive que
+    si la requête demande « includeSubPlans », que ce template n'envoie pas.
+    Et « {"code":200} » ne nomme personne : l'enveloppe de jsonRes est celle de
+    toutes les routes du produit, et un code 200 dans un corps JSON est le
+    format le plus répandu qui soit.
+    Rien n'a été relevé sur une instance : le constat est lu dans le code du
+    dépôt (dernier commit 2026-12-02), et les corps décrits ici sont composés
+    depuis les sérialisations que ce code impose, pas mesurés.
+  impact: |
+    Le constat est double. D'abord, il confirme qu'une console FastGPT est
+    atteignable sans session — ce qui vaut pour tout ce que l'instance sert :
+    la page de connexion, et toute autre route dont la garde serait aussi
+    conditionnelle que celle-ci.
+    Ensuite, il publie la configuration front de l'instance, c'est-à-dire la
+    liste blanche anonyme en entier. systemTitle et systemDescription nomment
+    l'exploitant — ce sont « 系统平台标题名称 » et le meta description de la page,
+    donc souvent le nom de l'équipe ou du client. isPlus dit si une licence
+    commerciale est active (« 商业版授权是否有效；未激活或已到期时为 false ») :
+    sur l'édition communautaire il vaut toujours false, puisque
+    buildSystemFrontendConfig écrit « const isPlus = isLicenseActive(licenseData); »
+    avec licenseData undefined quand PRO_URL n'est pas posé. login_method et
+    find_password_method énumèrent les canaux ouverts (email, phone) ; sso
+    rend son titre, son icône, son autoLogin et son « enabled » dérivé du
+    déploiement Pro ; oauth rend les Client ID GitHub, Google, Microsoft et
+    l'AppID WeChat configurés — des identifiants publics par nature, mais qui
+    disent quel annuaire d'entreprise est derrière la connexion. limit rend
+    uploadFileMaxAmount et uploadFileMaxSize, donc le format d'un envoi de
+    fichiers qu'un compte pourra faire. enable_team_model dit si les modèles
+    d'équipe sont activés. scripts, enfin, est « 前端注入的外部第三方脚本列表 » :
+    la liste des scripts tiers que l'instance injecte dans ses pages.
+    register_method, lui, ne dit plus ce que son nom laisse croire, et c'est à
+    vérifier avant d'en tirer une conclusion : le champ est marqué
+    « deprecated: true » dans FastGPTFeConfigsSchema avec la mention
+    « 已弃用；独立自助注册已退役，请改用 login_method 与 teamMode。仅在 getInitData
+    响应边界按有效团队模式兼容返回 [] 或 ["sync"] », et le handler le calcule
+    littéralement par « const deprecatedRegisterMethod: 'sync'[] =
+    effectiveTeamMode === 'sync' ? ['sync'] : []; ». Sur cette lignée il ne
+    vaut donc jamais ["email"] ni ["phone"] et n'annonce aucune auto-inscription
+    ouverte — contrairement à ce que lisent open-webui-signup-enabled
+    (enable_signup) et librechat-open-registration, dont ce template partage la
+    route publique mais pas la conclusion. Ce qu'il faut regarder à la place,
+    c'est login_method, et la politique de comptes de l'instance elle-même.
+  remediation: |
+    Il n'y a pas de réglage à activer sur cette route : la projection anonyme
+    est une branche assumée du handler — la page de connexion, la page de
+    tarifs et les conversations partagées en dépendent (« 匿名白名单覆盖登录、
+    价格和分享聊天的公共依赖 »), et aucune variable d'environnement ne la ferme.
+    La fermeture passe par ce qui entoure l'application.
+    Ne pas publier le port 3000 sur une interface non maîtrisée : le compose
+    officiel le mappe tel quel et pose HOSTNAME: 0.0.0.0. Quand la console doit
+    rester atteignable de l'extérieur, la placer derrière un reverse proxy qui
+    authentifie au moins /api/common/system/getInitData, ou restreindre l'accès
+    au réseau de l'exploitant.
+    Réduire ensuite ce que la liste blanche a à publier, puisque c'est elle qui
+    fait la fuite : ne pas écrire dans systemTitle ni systemDescription le nom
+    d'un client ou d'une équipe qu'on ne veut pas voir indexé, retirer de
+    scripts tout script tiers dont l'URL révèle un fournisseur interne, et
+    vérifier que oauth ne porte que des Client ID destinés à être publics.
+    Après une exposition, considérer comme lus le titre et la description de
+    l'instance, son état de licence, ses canaux de connexion et de
+    récupération de mot de passe, ses fournisseurs SSO et OAuth, ses limites
+    d'envoi de fichiers et la liste de ses scripts front — puis vérifier
+    depuis l'extérieur que GET /api/common/system/getInitData ne rend plus de
+    bufferId commençant par unAuth_.
+  reference:
+    - https://github.com/labring/FastGPT
+    - https://github.com/labring/FastGPT/blob/main/projects/app/src/pages/api/common/system/getInitData.ts
+    - https://github.com/labring/FastGPT/blob/main/packages/global/openapi/common/system/api.ts
+    - https://github.com/labring/FastGPT/blob/main/projects/app/src/service/middleware/entry.ts
+    - https://github.com/labring/FastGPT/blob/main/packages/service/common/http/entry.ts
+    - https://github.com/labring/FastGPT/blob/main/packages/service/common/response/index.ts
+    - https://github.com/labring/FastGPT/blob/main/packages/next/middle/csrf.ts
+    - https://github.com/labring/FastGPT/blob/main/packages/service/common/system/systemInstanceConfig/service.ts
+    - https://github.com/labring/FastGPT/blob/main/packages/service/common/system/systemInstanceConfig/frontend.ts
+    - https://github.com/labring/FastGPT/blob/main/packages/service/common/system/sso.ts
+    - https://github.com/labring/FastGPT/blob/main/packages/global/common/system/types/index.ts
+    - https://github.com/labring/FastGPT/blob/main/deploy/version/main/docker-compose.template.yml
+    - https://github.com/labring/FastGPT/blob/main/projects/app/next.config.ts
+  metadata:
+    max-request: 1
+    vendor: labring
+    product: fastgpt
+  tags: ai,llm,rag,fastgpt,labring,exposure,unauth,misconfig
+
+http:
+  # Une seule lecture, en GET, sans en-tête ni paramètre de requête. Le
+  # handler ne consulte de la requête que deux paramètres optionnels —
+  # bufferId et includeSubPlans — et l'absence des deux est précisément ce qui
+  # fait rendre la projection entière : un bufferId qui coïnciderait avec
+  # celui de l'instance ferait rendre la réponse courte, « { bufferId,
+  # ...(includeSubPlans && { subPlans }) } », sans feConfigs du tout.
+  #
+  # Rien d'autre n'est touché, et surtout pas le voisinage : le même produit
+  # sert POST /api/support/user/account/loginByPassword et les routes
+  # d'inscription. Le constat se lit, il ne se provoque pas.
+  - method: GET
+    path:
+      - "{{BaseURL}}/api/common/system/getInitData"
+
+    matchers:
+      # Un seul matcher, trois expressions conjointes — l'enveloppe, le
+      # vocabulaire de la projection anonyme, puis l'identifiant de cache qui
+      # dit que la réponse vient bien de la branche non authentifiée.
+      - type: dsl
+        name: init-data
+        condition: and
+        dsl:
+          # L'enveloppe de succès de jsonRes, ancrée au début du document :
+          # « res.status(code).json({ code, statusText: '', message, data }) »
+          # sérialise ces clés dans cet ordre, et statusText est littéralement
+          # vide sur cette branche — la branche d'erreur, elle, y écrit un nom
+          # de code (« csrf_invalid », par exemple). message n'est pas exigé :
+          # il passe par translateApiMessage, donc il n'appartient pas au
+          # serveur seul. L'ancrage écarte une page ou un document de
+          # supervision qui citerait la réponse sous une clé à lui ; les \s*
+          # absorbent l'intermédiaire qui réindente.
+          - 'regex("^\\{\\s*\"code\"\\s*:\\s*200\\s*,\\s*\"statusText\"\\s*:\\s*\"\"\\s*,", trim_space(body))'
+
+          # Le conteneur de la projection et le drapeau de licence, qui est le
+          # seul champ de commonConfig qu'un déploiement ne peut pas vider :
+          # buildSystemFrontendConfig écrit « isPlus » depuis
+          # isLicenseActive(), donc un booléen, toujours présent — là où
+          # systemTitle, systemDescription ou docUrl viennent de la
+          # configuration d'instance et peuvent manquer.
+          - 'contains(body, "\"feConfigs\"") && contains(body, "\"isPlus\"")'
+
+          # Le constat lui-même. Le gabarit littéral du handler —
+          # `unAuth_v13_sso_${ssoVersion}_${systemInitBufferId}` — avec
+          # l'énumération exacte de ssoVersion : 'unavailable' quand la lecture
+          # SSO a levé, '1' quand Pro déclare un service, '0' sur l'édition
+          # communautaire. Ce préfixe ne peut pas être rendu à une session
+          # valide : la branche authentifiée rend systemInitBufferId nu.
+          #
+          # Le repli, après ||, couvre les lignées dont le nombre du gabarit
+          # n'est pas 13 (le littéral a déjà été incrémenté douze fois) et le
+          # cas, inatteignable sur cette lignée mais écrit dans le code, où
+          # systemInitBufferId vide fait rendre bufferId:"" et escamote le
+          # préfixe. Il garde pourtant la branche anonyme, et positivement :
+          # le bufferId doit commencer par « unAuth_ » — la partie stable du
+          # gabarit — ou être vide, là où la branche authentifiée rend
+          # systemInitBufferId nu, qui commence par « v_ » (getClientConfig
+          # écrit `v_${tag}_license_${status}_frontend_${hash}`). Il repose
+          # ensuite sur les trois champs de loginConfig que la liste blanche
+          # écrit toujours — buildAuthMethodProjection rend des tableaux pour
+          # login_method et find_password_method, et le handler pose
+          # register_method sans condition —, et c'est leur voisinage qui
+          # nomme FastGPT : trois réglages de connexion en snake_case sous un
+          # feConfigs, dans une enveloppe code/statusText/message/data.
+          - 'regex("\"bufferId\"\\s*:\\s*\"unAuth_v13_sso_(?:unavailable|1|0)_", body) || (regex("\"bufferId\"\\s*:\\s*\"(?:unAuth_|\")", body) && contains(body, "\"login_method\"") && contains(body, "\"register_method\"") && contains(body, "\"find_password_method\""))'
+
+    # Aucun matcher de statut : la route rend 200 par construction — jsonRes
+    # est appelé avec « code: 200 » en dur depuis createApiEntry — donc
+    # l'exiger n'écarterait rien, et un intermédiaire peut rendre 200 sur tout
+    # comme réécrire le code de celui-ci.
+
+    extractors:
+      # L'identifiant de cache, qui porte l'état SSO ('0', '1' ou
+      # 'unavailable'), le tag de révision de la configuration et l'état de la
+      # licence — « v_<tag>_license_<inactive|expired|expiring|active> ».
+      - type: json
+        part: body
+        name: buffer_id
+        json:
+          - '.data.bufferId // empty'
+
+      # Le nom affiché de l'instance et sa description : « 系统平台标题名称 » et le
+      # meta description de la page, souvent ceux de l'équipe qui l'exploite.
+      - type: json
+        part: body
+        name: instance
+        json:
+          - '.data.feConfigs.systemTitle // empty'
+
+      - type: json
+        part: body
+        name: description
+        json:
+          - '.data.feConfigs.systemDescription // empty'
+
+      # Les canaux de connexion réellement ouverts. C'est ce champ, et non
+      # register_method — déprécié, réduit à [] ou ["sync"] —, qui dit quelque
+      # chose de la politique de comptes.
+      - type: json
+        part: body
+        name: login_method
+        json:
+          - '.data.feConfigs.login_method[]? | strings'

@@ -29,7 +29,7 @@ est ouvert.
 amont.
 
 <!-- couverture -->
-170 templates, 167 produits.
+171 templates, 168 produits.
 
 | Produit | Template | Sévérité |
 | --- | --- | --- |
@@ -69,6 +69,7 @@ amont.
 | exo | [`exo-cluster-state-exposed`](templates/exposure/exo-cluster-state-exposed.yaml) | high |
 | fastchat | [`fastchat-controller-exposed`](templates/exposure/fastchat-controller-exposed.yaml) | high |
 | fastdeploy | [`fastdeploy-api-server-exposed`](templates/exposure/fastdeploy-api-server-exposed.yaml) | high |
+| fastgpt | [`fastgpt-init-data-exposed`](templates/exposure/fastgpt-init-data-exposed.yaml) | medium |
 | feast | [`feast-vector-stores-exposed`](templates/exposure/feast-vector-stores-exposed.yaml) | high |
 | fiftyone | [`fiftyone-app-server-exposed`](templates/exposure/fiftyone-app-server-exposed.yaml) | high |
 | firecrawl | [`firecrawl-self-hosted-unauthenticated`](templates/exposure/firecrawl-self-hosted-unauthenticated.yaml) | high |
