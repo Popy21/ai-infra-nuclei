@@ -59853,3 +59853,494 @@ def test_gpud_matcher_compiles_and_fires_against_a_live_tls_server(tmp_path):
             ((200, GPUD_NO_GPU_INFO_BODY), states_ok)):
         _, hits, _ = scan(machine_info, states)
         assert hits == 0, (machine_info[1][:120], states[1][:120])
+
+
+# --------------------------------------------------------------------------
+# elizaOS (elizaOS/eliza) : le runtime d'agents « agentic operating system »,
+# dont le serveur HTTP est publié sur npm sous @elizaos/server et lancé par
+# AgentServer.start(). Tout /api tient au seul apiKeyAuthMiddleware, qui rend
+# next() quand ELIZA_SERVER_AUTH_TOKEN est absente.
+#
+# Ce que cette section amarre, et qui ne se devine pas :
+#
+#   - les corps relevés sont ceux d'une réplique : @elizaos/server 1.7.2
+#     installé depuis npm, Node 26.13.1, base PGlite, SERVER_HOST=127.0.0.1,
+#     port 3911, deux agents en base ;
+#   - le tableau est sous data.agents, pas sous data : la spec OpenAPI le dit
+#     et le code des deux versions publiées (1.2.0 et 1.7.2) l'écrit, là où
+#     VoltAgent rend un tableau nu sous data sur /agents ;
+#   - chaque entrée porte characterName et bio, que le schéma AgentInfo de la
+#     documentation ne liste pas : la forme retenue est celle du code ;
+#   - les actifs passent en tête (tri status puis name), d'où deux corps de
+#     longueurs différentes pour les mêmes deux agents ;
+#   - une instance sans agent rend {"success":true,"data":{"agents":[]}} :
+#     cette instance n'est pas couverte, l'énumération de status manque ;
+#   - "agentCount" n'est pas à elizaOS sur cette route — c'est la clé de
+#     LocalAGI sur le même chemin, et celle de /api/server/status d'elizaOS ;
+#   - sous ELIZA_SERVER_AUTH_TOKEN, l'anonyme reçoit 401 et un corps JSON en
+#     1.7.2, un text/plain en 1.2.0 ; avec la bonne clé, le même document.
+
+ELIZAOS_TEMPLATE = os.path.join(TEMPLATES_DIR, "exposure",
+                                "elizaos-agents-exposed.yaml")
+
+ELIZAOS_AGENTS_ROUTE = "/api/agents"
+
+# Verbatim, réplique : GET /api/agents sans en-tête, ELIZA_SERVER_AUTH_TOKEN
+# absente, deux agents en base et aucun runtime démarré. 324 octets.
+ELIZAOS_AGENTS_BODY = (
+    '{"success":true,"data":{"agents":[{"id":"2d7b8c40-1a5e-4c9b-8f63-0b4a2e'
+    '9d7c15","name":"researcher","characterName":"researcher","bio":"Reads p'
+    'apers","status":"inactive"},{"id":"9f1c6e2a-4b3d-4f8a-9c21-7e5d0a6b1f34'
+    '","name":"support-bot","characterName":"support-bot","bio":"Answers cus'
+    'tomer questions","status":"inactive"}]}}')
+
+# Verbatim, réplique : le même serveur après startAgents sur support-bot.
+# L'actif passe en tête. 322 octets.
+ELIZAOS_ACTIVE_BODY = (
+    '{"success":true,"data":{"agents":[{"id":"9f1c6e2a-4b3d-4f8a-9c21-7e5d0a'
+    '6b1f34","name":"support-bot","characterName":"support-bot","bio":"Answe'
+    'rs customer questions","status":"active"},{"id":"2d7b8c40-1a5e-4c9b-8f6'
+    '3-0b4a2e9d7c15","name":"researcher","characterName":"researcher","bio":'
+    '"Reads papers","status":"inactive"}]}}')
+
+# Verbatim, réplique : le même serveur sur une base sans agent. 37 octets.
+ELIZAOS_EMPTY_BODY = '{"success":true,"data":{"agents":[]}}'
+
+# Verbatim, réplique : GET /api/agents/<uuid> (365 octets), le personnage
+# stocké, et les trois routes publiques — /api/server/status (69),
+# /api/server/health (503, 112) et /api/server/ping (39).
+ELIZAOS_AGENT_BODY = (
+    '{"success":true,"data":{"id":"9f1c6e2a-4b3d-4f8a-9c21-7e5d0a6b1f34","en'
+    'abled":true,"server_id":null,"createdAt":1796197167696,"updatedAt":1796'
+    '197167696,"name":"support-bot","username":"","bio":["Answers customer q'
+    'uestions"],"messageExamples":[],"postExamples":[],"topics":[],"adjectiv'
+    'es":[],"knowledge":[],"plugins":[],"settings":{},"style":{},"status":"i'
+    'nactive"}}')
+ELIZAOS_SERVER_STATUS_BODY = (
+    '{"status":"ok","agentCount":0,"timestamp":"2026-12-02T07:39:27.759Z"}')
+ELIZAOS_SERVER_HEALTH_BODY = (
+    '{"status":"OK","version":"unknown","timestamp":"2026-12-02T07:39:27.764'
+    'Z","dependencies":{"agents":"no_agents"}}')
+ELIZAOS_PING_BODY = '{"pong":true,"timestamp":1796197167768}'
+
+# Verbatim, réplique : une route absente sous /api (73 octets), GET / avec
+# ELIZA_UI_ENABLE=false (403, 9 octets), et les trois premières lignes de
+# l'interface web servie par défaut (200, text/html, 499 octets).
+ELIZAOS_API_NOT_FOUND_BODY = (
+    '{"success":false,"error":{"message":"API endpoint not found","code":404}}')
+ELIZAOS_FORBIDDEN_BODY = "Forbidden"
+ELIZAOS_UI_HEAD = '<!doctype html>\n<html lang="en" class="dark">\n  <head>'
+
+# Verbatim, réplique sous ELIZA_SERVER_AUTH_TOKEN : le 401 rendu à l'anonyme
+# comme à une mauvaise clé (76 octets). Le même corps en 1.2.0 est un
+# text/plain, lu dans le paquet publié.
+ELIZAOS_UNAUTHORIZED_BODY = (
+    '{"error":"API key required","message":"Missing or invalid X-API-KEY '
+    'header"}')
+ELIZAOS_LEGACY_UNAUTHORIZED_BODY = "Unauthorized: Invalid or missing X-API-KEY"
+
+# L'ordre des clés d'une entrée dans l'objet que construit le handler, que
+# JSON.stringify suit à l'écriture.
+ELIZAOS_ENTRY_FIELDS = ("id", "name", "characterName", "bio", "status")
+
+
+def elizaos_entry(agent_id, name, bio, status):
+    """Une entrée d'AgentInfo, clés dans l'ordre du handler."""
+    return {"id": agent_id, "name": name, "characterName": name, "bio": bio,
+            "status": status}
+
+
+def elizaos_agents(entries, data_key="agents", envelope=True, indent=None):
+    """
+    L'enveloppe de sendSuccess : res.json({ success: true, data }), donc
+    JSON.stringify — compact, clés dans l'ordre d'insertion. Le test des
+    fixtures vérifie qu'elle rend octet pour octet les corps relevés, ce qui
+    autorise à composer avec elle ceux que la réplique n'a pas rendus.
+    """
+    data = entries if data_key is None else {data_key: entries}
+    document = {"success": True, "data": data} if envelope else data
+    if indent is not None:
+        return json.dumps(document, indent=indent, ensure_ascii=False)
+    return json.dumps(document, separators=(",", ":"), ensure_ascii=False)
+
+
+ELIZAOS_RELEVE_ENTRIES = json.loads(ELIZAOS_AGENTS_BODY)["data"]["agents"]
+ELIZAOS_ACTIVE_ENTRIES = json.loads(ELIZAOS_ACTIVE_BODY)["data"]["agents"]
+
+# Composé : un nom qui porte un guillemet et une barre oblique inverse
+# échappés, et un seul agent.
+ELIZAOS_ESCAPED_NAME_BODY = elizaos_agents([elizaos_entry(
+    "9f1c6e2a-4b3d-4f8a-9c21-7e5d0a6b1f34", 'say "hi" \\ bye', "", "active")])
+
+# Les corps relevés réindentés par un intermédiaire.
+ELIZAOS_REINDENTED_BODY = elizaos_agents(ELIZAOS_RELEVE_ENTRIES, indent=2)
+ELIZAOS_REINDENTED_ACTIVE_BODY = elizaos_agents(ELIZAOS_ACTIVE_ENTRIES,
+                                                indent=2)
+
+# La liste recopiée sous une clé, ou citée dans une page.
+ELIZAOS_QUOTED_BODY = '{"eliza":%s,"checked_at":0}' % ELIZAOS_AGENTS_BODY
+ELIZAOS_QUOTED_IN_HTML_BODY = (
+    "<html><body><pre>%s</pre></body></html>" % ELIZAOS_AGENTS_BODY)
+
+# Composé : les formes voisines qui ne sont pas celle du code — data en
+# tableau nu (ce que montre une autre page de la documentation, et ce que rend
+# VoltAgent), agents en objet indexé par identifiant, l'enveloppe retirée, les
+# clés dans l'autre ordre, data sans agents.
+ELIZAOS_BARE_DATA_BODY = elizaos_agents(ELIZAOS_RELEVE_ENTRIES, data_key=None)
+ELIZAOS_OBJECT_AGENTS_BODY = elizaos_agents(
+    {entry["id"]: entry for entry in ELIZAOS_RELEVE_ENTRIES})
+ELIZAOS_NO_ENVELOPE_BODY = elizaos_agents(ELIZAOS_RELEVE_ENTRIES,
+                                          envelope=False)
+ELIZAOS_DATA_FIRST_BODY = json.dumps(
+    {"data": {"agents": ELIZAOS_RELEVE_ENTRIES}, "success": True},
+    separators=(",", ":"))
+ELIZAOS_NO_AGENTS_KEY_BODY = elizaos_agents(
+    len(ELIZAOS_RELEVE_ENTRIES), data_key="total")
+
+# Composé : un état hors énumération (VoltAgent écrit "idle"), un identifiant
+# qui n'est pas un UUID, et un succès à faux.
+ELIZAOS_IDLE_STATUS_BODY = elizaos_agents([elizaos_entry(
+    "9f1c6e2a-4b3d-4f8a-9c21-7e5d0a6b1f34", "support-bot", "", "idle")])
+ELIZAOS_NAMED_ID_BODY = elizaos_agents([elizaos_entry(
+    "support-bot", "support-bot", "", "active")])
+ELIZAOS_FAILURE_BODY = json.dumps(
+    {"success": False, "data": {"agents": ELIZAOS_RELEVE_ENTRIES}},
+    separators=(",", ":"))
+
+
+def elizaos_block():
+    doc = load(ELIZAOS_TEMPLATE)
+    blocks = [b for b in (doc.get("http") or [])
+              if "{{BaseURL}}%s" % ELIZAOS_AGENTS_ROUTE
+              in (b.get("path") or [])]
+    assert blocks, "le template n'interroge pas GET /api/agents"
+    return blocks[0]
+
+
+def elizaos_matcher():
+    found = [m for m in elizaos_block().get("matchers") or []
+             if m.get("name") == "agents"]
+    assert len(found) == 1, "matcher 'agents' absent ou en double"
+    return found[0]
+
+
+def elizaos_fires(status, body):
+    """Un bloc, une requête : `body` est la réponse que le moteur juge."""
+    return dsl_matcher_hits(elizaos_matcher(), [(status, body)])
+
+
+def test_elizaos_fixtures_hold_the_bodies_read_on_the_replica():
+    for body, size in ((ELIZAOS_AGENTS_BODY, 324),
+                       (ELIZAOS_ACTIVE_BODY, 322),
+                       (ELIZAOS_EMPTY_BODY, 37),
+                       (ELIZAOS_AGENT_BODY, 365),
+                       (ELIZAOS_SERVER_STATUS_BODY, 69),
+                       (ELIZAOS_SERVER_HEALTH_BODY, 112),
+                       (ELIZAOS_PING_BODY, 39),
+                       (ELIZAOS_API_NOT_FOUND_BODY, 73),
+                       (ELIZAOS_FORBIDDEN_BODY, 9),
+                       (ELIZAOS_UNAUTHORIZED_BODY, 76)):
+        assert len(body.encode("utf-8")) == size, (
+            f"le Content-Length relevé — {body[:40]}")
+
+    for body, entries in ((ELIZAOS_AGENTS_BODY, ELIZAOS_RELEVE_ENTRIES),
+                          (ELIZAOS_ACTIVE_BODY, ELIZAOS_ACTIVE_ENTRIES),
+                          (ELIZAOS_EMPTY_BODY, [])):
+        assert elizaos_agents(entries) == body, (
+            "la sérialisation compacte, clés dans l'ordre d'insertion, ne "
+            "rend plus le corps relevé : les corps composés ne diraient plus "
+            "rien du serveur réel"
+        )
+        document = json.loads(body)
+        assert list(document) == ["success", "data"], (
+            "sendSuccess écrit success puis data")
+        assert document["success"] is True
+        assert list(document["data"]) == ["agents"], (
+            "sendSuccess(res, { agents: response }) : le tableau est sous "
+            "data.agents, pas sous data"
+        )
+
+    for entry in ELIZAOS_RELEVE_ENTRIES + ELIZAOS_ACTIVE_ENTRIES:
+        assert list(entry) == list(ELIZAOS_ENTRY_FIELDS), (
+            "l'ordre des clés de l'objet que construit le handler")
+        assert entry["characterName"] == entry["name"], (
+            "characterName: agent.name || '' — le même nom")
+        assert entry["status"] in ("active", "inactive")
+        assert re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}"
+                            r"-[0-9a-f]{12}", entry["id"]), (
+            "id est un UUID : c'est ce que le matcher exige du premier")
+
+    assert [e["status"] for e in ELIZAOS_ACTIVE_ENTRIES] == [
+        "active", "inactive"], "le tri passe les actifs en tête"
+    assert [e["name"] for e in ELIZAOS_RELEVE_ENTRIES] == [
+        "researcher", "support-bot"], "à état égal, le tri suit le nom"
+    assert {e["id"] for e in ELIZAOS_RELEVE_ENTRIES} == {
+        e["id"] for e in ELIZAOS_ACTIVE_ENTRIES}, (
+        "les mêmes deux agents, dans l'autre ordre")
+
+    assert json.loads(ELIZAOS_UNAUTHORIZED_BODY) == {
+        "error": "API key required",
+        "message": "Missing or invalid X-API-KEY header"}
+    assert json.loads(ELIZAOS_API_NOT_FOUND_BODY)["success"] is False
+    assert json.loads(ELIZAOS_SERVER_STATUS_BODY)["agentCount"] == 0, (
+        "agentCount est une clé d'elizaOS, mais de /api/server/status")
+    assert json.loads(ELIZAOS_AGENT_BODY)["data"]["bio"] == [
+        "Answers customer questions"], (
+        "le personnage stocké rend la biographie entière, là où la liste n'en "
+        "donne que la première ligne"
+    )
+    assert ELIZAOS_UI_HEAD.startswith("<!doctype html>")
+
+
+def test_elizaos_probe_reads_the_agent_list_and_nothing_else():
+    doc = load(ELIZAOS_TEMPLATE)
+    assert request_routes(doc) == {("GET", ELIZAOS_AGENTS_ROUTE)}, (
+        "le template ne lit que /api/agents : toute l'API étant ouverte, "
+        "GET /api/agents/<uuid> rendrait le personnage stocké et "
+        "/api/system/env/local le fichier .env, et les routes d'écriture, de "
+        "messagerie et de création ne sont jamais appelées"
+    )
+    assert len(doc["http"]) == 1
+    block = elizaos_block()
+    assert block.get("path") == ["{{BaseURL}}%s" % ELIZAOS_AGENTS_ROUTE]
+    assert str(block.get("method", "GET")).upper() == "GET"
+    assert not block.get("body") and not block.get("raw"), (
+        "aucune requête ne porte de corps")
+    assert not block.get("headers"), (
+        "aucun en-tête : avec la bonne clé, le serveur rend le même document")
+    assert not block.get("req-condition"), "une seule requête"
+
+    info = doc["info"]
+    meta = info.get("metadata") or {}
+    assert meta.get("max-request") == 1
+    assert meta.get("vendor") == "elizaos"
+    assert meta.get("product") == "eliza", (
+        "un produit distinct de localagi, que le pack couvre déjà sur le même "
+        "chemin /api/agents"
+    )
+    assert info["severity"] == "high"
+
+    description = re.sub(r"\s+", " ", info["description"])
+    for quote in (
+            "const apiKeyConfigured = "
+            "!!process.env.ELIZA_SERVER_AUTH_TOKEN",
+            'const apiKey = req.headers?.["x-api-key"]',
+            'this.app.use("/api", apiKeyAuthMiddleware)',
+            "let requestedPort = 3000",
+            'const host = process.env.SERVER_HOST || "0.0.0.0"',
+            "sendSuccess(res, { agents: response })",
+            "res.status(status).json({ success: true, data })",
+            'runtimes.includes(agent.id) ? "active" : "inactive"'):
+        assert quote in description, (
+            f"ce qui fonde le défaut est relevé à la source — {quote}")
+    for fragment in (ELIZAOS_AGENTS_BODY, ELIZAOS_EMPTY_BODY,
+                     ELIZAOS_UNAUTHORIZED_BODY):
+        assert fragment in description, (
+            f"le corps relevé sur la réplique est écrit dans le template — "
+            f"{fragment[:40]}")
+    for marker in ("1.7.2", "1.2.0", "324 octets", "322 octets", "37 octets",
+                   "76 octets", "port 3911", "port 3000", "data.agents",
+                   "Vibestack"):
+        assert marker in description, (
+            f"ce qui a été relevé, sur quelle version et sur quel port — "
+            f"{marker}")
+
+    impact = re.sub(r"\s+", " ", info["impact"])
+    for route in ("GET /api/agents/<uuid>", "POST /api/agents",
+                  "PATCH /api/agents/<uuid>", "POST /api/messaging/submit",
+                  "GET /api/system/env/local", "const isProd = false"):
+        assert route in impact, f"l'impact relevé dans le code — {route}"
+    assert "le template n'en appelle aucune" in impact, (
+        "l'impact dit où s'arrête ce qui a été exercé")
+
+    remediation = re.sub(r"\s+", " ", info["remediation"])
+    assert "ELIZA_SERVER_AUTH_TOKEN" in remediation
+    assert "SERVER_HOST=127.0.0.1" in remediation
+
+
+def test_elizaos_matcher_rests_on_the_agent_list_not_on_the_status():
+    block = elizaos_block()
+    matchers = block.get("matchers") or []
+    assert [m.get("type") for m in matchers] == ["dsl"], (
+        "aucun matcher de statut : sous ELIZA_SERVER_AUTH_TOKEN l'anonyme "
+        "reçoit 401, et GET / rend l'interface web pour tout le monde"
+    )
+    matcher = elizaos_matcher()
+    assert matcher.get("condition") == "and", (
+        "les deux expressions doivent passer, sinon l'énumération de status "
+        "ne discrimine plus rien"
+    )
+    expressions = matcher.get("dsl") or []
+    assert len(expressions) == 2
+    assert not any("status_code" in e or "header" in e for e in expressions)
+    joined = " ".join(expressions)
+    for key in ('\\"success\\"', '\\"agents\\"', '\\"status\\"',
+                "active|inactive"):
+        assert key in joined, f"le matcher perd {key}"
+    assert "agentCount" not in joined, (
+        "agentCount est la clé de LocalAGI sur ce même chemin, et celle de "
+        "/api/server/status d'elizaOS : le matcher ne doit pas s'y poser"
+    )
+
+    for status, body, why in (
+        (200, ELIZAOS_AGENTS_BODY, "les deux agents relevés"),
+        (200, ELIZAOS_ACTIVE_BODY, "un agent en service"),
+        (200, ELIZAOS_ESCAPED_NAME_BODY, "un nom aux caractères échappés"),
+        (200, ELIZAOS_REINDENTED_BODY, "le corps réindenté"),
+        (200, ELIZAOS_REINDENTED_ACTIVE_BODY, "l'agent actif réindenté"),
+        (500, ELIZAOS_AGENTS_BODY, "un autre statut"),
+    ):
+        assert elizaos_fires(status, body), (
+            f"le template ne reconnaît pas {why}")
+
+    for status, body, why in (
+        (200, ELIZAOS_EMPTY_BODY, "l'instance sans agent"),
+        (401, ELIZAOS_UNAUTHORIZED_BODY, "le 401 sous jeton"),
+        (200, ELIZAOS_UNAUTHORIZED_BODY, "le même corps rendu en 200"),
+        (401, ELIZAOS_LEGACY_UNAUTHORIZED_BODY, "le 401 en texte de 1.2.0"),
+        (200, ELIZAOS_AGENT_BODY, "le personnage d'un agent"),
+        (200, ELIZAOS_SERVER_STATUS_BODY, "/api/server/status"),
+        (503, ELIZAOS_SERVER_HEALTH_BODY, "/api/server/health"),
+        (200, ELIZAOS_PING_BODY, "/api/server/ping"),
+        (404, ELIZAOS_API_NOT_FOUND_BODY, "une route absente sous /api"),
+        (403, ELIZAOS_FORBIDDEN_BODY, "GET / sans interface web"),
+        (200, ELIZAOS_UI_HEAD, "l'interface web"),
+        (200, ELIZAOS_QUOTED_BODY, "la liste recopiée sous une clé"),
+        (200, ELIZAOS_QUOTED_IN_HTML_BODY, "une page qui cite la réponse"),
+        (200, ELIZAOS_BARE_DATA_BODY, "un tableau nu sous data"),
+        (200, ELIZAOS_OBJECT_AGENTS_BODY, "des agents en objet indexé"),
+        (200, ELIZAOS_NO_ENVELOPE_BODY, "la liste sans enveloppe"),
+        (200, ELIZAOS_DATA_FIRST_BODY, "data avant success"),
+        (200, ELIZAOS_NO_AGENTS_KEY_BODY, "un data sans agents"),
+        (200, ELIZAOS_IDLE_STATUS_BODY, "un état hors énumération"),
+        (200, ELIZAOS_NAMED_ID_BODY, "un identifiant qui n'est pas un UUID"),
+        (200, ELIZAOS_FAILURE_BODY, "un succès à faux"),
+        (200, "", "un corps vide"),
+    ):
+        assert not elizaos_fires(status, body), (
+            f"le template conclut sur {why}")
+
+
+def test_elizaos_and_the_other_agent_lists_of_the_pack_stay_apart():
+    """
+    Le pack lit d'autres listes d'agents : LocalAGI sur ce même chemin
+    /api/agents, VoltAgent sous la même enveloppe success/data, Mastra sur
+    /api/agents aussi. Aucune des trois n'écrit data.agents avec l'énumération
+    active/inactive — et aucune des deux autres ne lit le document d'elizaOS.
+    """
+    for body, product in (
+            (LOCALAGI_AGENTS_BODY, "LocalAGI"),
+            (LOCALAGI_EMPTY_BODY, "LocalAGI sur un pool vide"),
+            (VOLTAGENT_OPEN_BODY, "VoltAgent"),
+            (MASTRA_AGENTS_BODY, "Mastra")):
+        assert not elizaos_fires(200, body), (
+            f"le template lit le document de {product} comme celui d'elizaOS")
+
+    for body, why in ((ELIZAOS_AGENTS_BODY, "les deux agents relevés"),
+                      (ELIZAOS_ACTIVE_BODY, "un agent en service"),
+                      (ELIZAOS_EMPTY_BODY, "l'instance sans agent")):
+        assert not localagi_fires(200, body), (
+            f"le template LocalAGI déclenche sur elizaOS — {why}")
+        assert not voltagent_fires(200, body), (
+            f"le template VoltAgent déclenche sur elizaOS — {why}")
+
+
+def test_elizaos_extractors_report_the_agent_ids_and_names():
+    extractors = elizaos_block().get("extractors") or []
+    assert [e.get("type") for e in extractors] == ["json", "json"]
+    by_name = {e.get("name"): e.get("json") for e in extractors}
+    assert by_name == {
+        "agents": [".data.agents[]?.id | strings"],
+        "names": [".data.agents[]?.name | strings"],
+    }, (
+        "les identifiants que GET /api/agents/<uuid> et PATCH prennent dans "
+        f"leur chemin, et les noms qui vont avec — {by_name}"
+    )
+
+
+@pytest.mark.skipif(shutil.which("nuclei") is None, reason="nuclei absent")
+def test_elizaos_matcher_compiles_and_fires_against_a_live_server():
+    """
+    `elizaos_fires` rejoue le matcher en Python : seul un scan contre un vrai
+    serveur dit que le lexer de nuclei lit le motif pareil, que le moteur
+    n'émet qu'un GET sans en-tête d'authentification, et ce que les
+    extracteurs rendent.
+    """
+    def scan(status, payload):
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                seen.append((self.command, self.path,
+                             self.headers.get("Authorization"),
+                             self.headers.get("X-API-KEY")))
+                if self.command == "GET" and self.path == ELIZAOS_AGENTS_ROUTE:
+                    self.reply(status, payload)
+                else:
+                    self.reply(404, ELIZAOS_API_NOT_FOUND_BODY)
+
+            # Toute autre méthode est consignée : le template n'en émet pas.
+            do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = do_GET
+            do_OPTIONS = do_GET
+
+            def reply(self, code, body):
+                data = body.encode("utf-8")
+                self.send_response(code)
+                if body.startswith("{"):
+                    ctype = "application/json"
+                elif body.startswith("<"):
+                    ctype = "text/html; charset=utf-8"
+                else:
+                    ctype = "text/plain; charset=utf-8"
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            r = subprocess.run(
+                ["nuclei", "-t", ELIZAOS_TEMPLATE,
+                 "-u", "http://127.0.0.1:%d" % server.server_port,
+                 "-duc", "-auth=false", "-jsonl", "-silent"],
+                capture_output=True, text=True, timeout=90,
+                stdin=subprocess.DEVNULL,
+            )
+        finally:
+            server.shutdown()
+        assert r.returncode == 0, r.stdout + r.stderr
+        lines = [json.loads(line) for line in r.stdout.splitlines()
+                 if line.strip()]
+        assert {item.get("template-id") for item in lines} <= {
+            "elizaos-agents-exposed"}, r.stdout + r.stderr
+        return seen, [(item.get("matcher-name"),
+                       sorted(item.get("extracted-results") or []))
+                      for item in lines]
+
+    seen, hits = scan(200, ELIZAOS_AGENTS_BODY)
+    assert seen == [("GET", ELIZAOS_AGENTS_ROUTE, None, None)], (
+        f"un GET, sans en-tête Authorization ni X-API-KEY — {seen}")
+    assert hits == [("agents", sorted(
+        [e["id"] for e in ELIZAOS_RELEVE_ENTRIES]
+        + [e["name"] for e in ELIZAOS_RELEVE_ENTRIES]))], hits
+
+    _, hits = scan(200, ELIZAOS_ACTIVE_BODY)
+    assert len(hits) == 1 and hits[0][0] == "agents", (
+        f"l'agent en service déclenche — {hits}")
+
+    for status, payload, why in (
+            (200, ELIZAOS_EMPTY_BODY, "l'instance sans agent"),
+            (401, ELIZAOS_UNAUTHORIZED_BODY, "le 401 sous jeton"),
+            (200, ELIZAOS_SERVER_STATUS_BODY, "/api/server/status"),
+            (200, ELIZAOS_BARE_DATA_BODY, "un tableau nu sous data"),
+            (200, ELIZAOS_QUOTED_BODY, "la liste recopiée sous une clé"),
+            (200, LOCALAGI_AGENTS_BODY, "le tableau de bord de LocalAGI")):
+        _, hits = scan(status, payload)
+        assert hits == [], (why, status, payload[:120], hits)

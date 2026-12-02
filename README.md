@@ -29,7 +29,7 @@ est ouvert.
 amont.
 
 <!-- couverture -->
-169 templates, 166 produits.
+170 templates, 167 produits.
 
 | Produit | Template | Sévérité |
 | --- | --- | --- |
@@ -64,6 +64,7 @@ amont.
 | dynamo | [`dynamo-frontend-exposed`](templates/exposure/dynamo-frontend-exposed.yaml) | high |
 | easy-dataset | [`easy-dataset-model-config-exposed`](templates/exposure/easy-dataset-model-config-exposed.yaml) | high |
 | easydiffusion | [`easydiffusion-system-info-exposed`](templates/exposure/easydiffusion-system-info-exposed.yaml) | high |
+| eliza | [`elizaos-agents-exposed`](templates/exposure/elizaos-agents-exposed.yaml) | high |
 | evidently | [`evidently-ui-exposed`](templates/exposure/evidently-ui-exposed.yaml) | medium |
 | exo | [`exo-cluster-state-exposed`](templates/exposure/exo-cluster-state-exposed.yaml) | high |
 | fastchat | [`fastchat-controller-exposed`](templates/exposure/fastchat-controller-exposed.yaml) | high |

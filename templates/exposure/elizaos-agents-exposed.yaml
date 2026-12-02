@@ -1,0 +1,149 @@
+id: elizaos-agents-exposed
+
+info:
+  name: elizaOS - Unauthenticated Agent Inventory Exposed via /api/agents
+  author: popy21
+  severity: high
+  description: |
+    elizaOS (elizaOS/eliza, « Open source agentic operating system ») sert son
+    runtime d'agents par un serveur Express, publié sur npm sous
+    @elizaos/server et lancé par AgentServer.start() — ce que fait
+    « elizaos start ». Produit distinct de LocalAGI, que le pack couvre déjà
+    sur le même chemin /api/agents.
+    L'authentification est optionnelle et toute l'API tient à une seule
+    variable. src/middleware/api-key.ts : « const apiKeyConfigured =
+    !!process.env.ELIZA_SERVER_AUTH_TOKEN; if (!apiKeyConfigured) { ... return
+    next(); } » puis, sinon, « const apiKey = req.headers?.["x-api-key"]; if
+    (!apiKey || apiKey !== process.env.ELIZA_SERVER_AUTH_TOKEN) { ... return
+    res.status(401) } ». Ce middleware est le seul garde du préfixe
+    (« this.app.use("/api", apiKeyAuthMiddleware) »), et le serveur écoute par
+    défaut sur toutes les interfaces, port 3000 : « let requestedPort = 3000 »
+    corrigé par SERVER_PORT, « const host = process.env.SERVER_HOST ||
+    "0.0.0.0" ». La documentation le dit aussi — ELIZA_SERVER_AUTH_TOKEN,
+    « Default: Unset (no authentication required) », « When unset, all API
+    endpoints are publicly accessible ».
+    GET /api/agents (src/api/agents/crud.ts) rend
+    « sendSuccess(res, { agents: response }) », et sendSuccess écrit
+    l'enveloppe « res.status(status).json({ success: true, data }) ». Chaque
+    entrée porte, dans cet ordre, id, name, characterName, bio (la première
+    ligne de la biographie du personnage) et status, « agent.id &&
+    runtimes.includes(agent.id) ? "active" : "inactive" » ; la liste est triée
+    les actifs d'abord, puis par nom.
+    Relevé sur une réplique : @elizaos/server 1.7.2 (dernière version 1.x
+    publiée, 2026-01-19) installé depuis npm, Node 26.13.1, base PGlite,
+    SERVER_HOST=127.0.0.1, port 3911, ELIZA_SERVER_AUTH_TOKEN absente, deux
+    agents en base. Sans aucun en-tête, GET /api/agents rend 200,
+    application/json, 324 octets :
+    {"success":true,"data":{"agents":[{"id":"2d7b8c40-1a5e-4c9b-8f63-0b4a2e9d7c15","name":"researcher","characterName":"researcher","bio":"Reads papers","status":"inactive"},{"id":"9f1c6e2a-4b3d-4f8a-9c21-7e5d0a6b1f34","name":"support-bot","characterName":"support-bot","bio":"Answers customer questions","status":"inactive"}]}}
+    ; un runtime démarré pour le second, 322 octets, l'actif passant en tête
+    avec "status":"active". Les deux champs characterName et bio ne figurent
+    pas dans le schéma AgentInfo de la documentation : la forme relevée est
+    celle du code, et elle est la même en 1.2.0 (la version de la spec
+    publiée, 2025-07-09) qu'en 1.7.2 — le tableau est sous data.agents dans
+    les deux.
+    Limites. Une instance sans agent rend {"success":true,"data":{"agents":[]}}
+    (37 octets) : rien à inventorier, pas de constat. Les branches par défaut
+    du dépôt (main, develop) portent désormais la lignée 2.x, « Eliza on
+    Vibestack », qui n'a plus de packages/server ni aucune occurrence
+    d'ELIZA_SERVER_AUTH_TOKEN : le serveur visé ici est la lignée 1.x publiée
+    sur npm.
+    Contrôle négatif sur la même réplique, ELIZA_SERVER_AUTH_TOKEN posée :
+    sans en-tête comme avec une mauvaise clé, /api/agents rend 401 et 76
+    octets, {"error":"API key required","message":"Missing or invalid
+    X-API-KEY header"} ; avec le bon X-API-KEY, le document est le même, 324
+    octets : le constat tient à l'absence d'en-tête. En 1.2.0 ce 401 est un
+    text/plain, « Unauthorized: Invalid or missing X-API-KEY ».
+  impact: |
+    Un anonyme inventorie les agents déclarés, leur nom, la première ligne de
+    leur biographie et leur état — en service ou non —, et lève les
+    identifiants que les routes d'écriture prennent dans leur chemin. Toute
+    l'API est derrière le même middleware absent, pas seulement cette route :
+    GET /api/agents/<uuid> rend le personnage stocké (relevé sur la réplique,
+    365 octets : plugins, settings, style, bio complète), POST /api/agents le
+    crée, PATCH /api/agents/<uuid> le modifie et redémarre son runtime, et
+    POST /api/messaging/submit lui parle. Pire, GET /api/system/env/local rend
+    « success: true, data: localEnvs » — le fichier .env de l'instance, clés
+    de fournisseur de LLM comprises — et son garde de production est replié à
+    la constante « const isProd = false » dans le paquet publié. Ces routes
+    sont relevées dans le code ; le template n'en appelle aucune. La
+    documentation donne /api/server/status et /api/server/health pour
+    publiques (security: []), mais sur la réplique sous jeton /api/server/status
+    rend 401 comme le reste : tout /api est gardé ou rien ne l'est.
+  remediation: |
+    Poser ELIZA_SERVER_AUTH_TOKEN (une clé forte) : apiKeyAuthMiddleware exige
+    alors l'en-tête X-API-KEY sur tout /api, et l'anonyme reçoit 401. Lier le
+    serveur à la boucle locale (SERVER_HOST=127.0.0.1, SERVER_PORT si le port
+    3000 est publié) ou ne l'exposer que derrière un reverse proxy
+    authentifiant — l'interface web, elle, reste servie sans clé : le
+    middleware ne couvre que /api. Une instance restée ouverte a pu être lue :
+    changer les clés de fournisseur de LLM et les secrets du fichier .env,
+    relire la liste des agents pour en repérer un qui n'aurait pas été créé
+    par l'opérateur, et relire la consommation facturée. Vérifier depuis
+    l'extérieur que GET /api/agents rend 401.
+  reference:
+    - https://github.com/elizaOS/eliza
+    - https://registry.npmjs.org/@elizaos/server
+    - https://docs.elizaos.ai/rest-reference/agents/list-all-agents
+    - https://docs.elizaos.ai/projects/environment-variables
+  metadata:
+    max-request: 1
+    vendor: elizaos
+    product: eliza
+  tags: ai,llm,agent,elizaos,exposure,unauth,misconfig
+
+http:
+  # Une seule lecture, en GET, sans corps ni en-tête : GET /api/agents, qui
+  # liste les agents et ne lance rien. GET / n'est pas lu — c'est l'interface
+  # web (200, text/html), servie avec ou sans jeton puisque le middleware ne
+  # couvre que /api, ou 403 « Forbidden » quand ELIZA_UI_ENABLE=false : ni
+  # l'un ni l'autre ne dit rien des agents.
+  #
+  # Rien d'autre n'est touché : GET /api/agents/<uuid> rend le personnage
+  # stocké, GET /api/system/env/local le fichier .env, POST /api/agents crée
+  # un agent, PATCH /api/agents/<uuid> le modifie et POST
+  # /api/messaging/submit lui parle. Aucun en-tête X-API-KEY ni Authorization :
+  # c'est l'accès anonyme qui est constaté.
+  - method: GET
+    path:
+      - "{{BaseURL}}/api/agents"
+
+    matchers:
+      # L'enveloppe de sendSuccess ancrée au début du corps — success vrai,
+      # puis data, un objet dont la première clé est agents, une liste —, et
+      # le premier élément qui s'ouvre sur un id en UUID puis name, dans
+      # l'ordre de l'objet que le handler construit. L'ancrage écarte une page
+      # HTML ou un document qui citerait la réponse ; les \s* absorbent
+      # l'intermédiaire qui réindente.
+      #
+      # C'est data.agents qui discrimine : VoltAgent rend
+      # {"success":true,"data":[...]} sur /agents, un tableau nu, et LocalAGI
+      # s'ouvre sur "actions" puis "agentCount" sur ce même chemin
+      # /api/agents. La clé agentCount n'est donc jamais lue ici — elle est à
+      # LocalAGI, et elle figure aussi dans /api/server/status d'elizaOS.
+      #
+      # Puis l'énumération du champ status, qui nomme le produit : active ou
+      # inactive, là où VoltAgent écrit "idle". Une valeur de chaîne ne peut
+      # pas imiter cette clé — JSON y échappe le guillemet.
+      - type: dsl
+        name: agents
+        condition: and
+        dsl:
+          - 'regex("^\\{\\s*\"success\"\\s*:\\s*true\\s*,\\s*\"data\"\\s*:\\s*\\{\\s*\"agents\"\\s*:\\s*\\[\\s*\\{\\s*\"id\"\\s*:\\s*\"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\"\\s*,\\s*\"name\"\\s*:\\s*\"", trim_space(body))'
+          - 'regex("\"status\"\\s*:\\s*\"(?:active|inactive)\"", body)'
+
+    # Aucun matcher de statut : sous ELIZA_SERVER_AUTH_TOKEN l'anonyme reçoit
+    # 401, et un intermédiaire peut rendre 200 sur tout.
+
+    extractors:
+      # Les identifiants d'agent — ceux que GET /api/agents/<uuid> et PATCH
+      # prennent dans leur chemin — et les noms qui vont avec. « strings »
+      # écarte un élément qui ne serait pas une chaîne.
+      - type: json
+        name: agents
+        json:
+          - '.data.agents[]?.id | strings'
+
+      - type: json
+        name: names
+        json:
+          - '.data.agents[]?.name | strings'
