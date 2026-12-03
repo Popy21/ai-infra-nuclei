@@ -1,0 +1,245 @@
+id: graphiti-server-exposed
+
+info:
+  name: Graphiti - Unauthenticated Reference REST Server Exposed
+  author: popy21
+  severity: high
+  description: |
+    Graphiti (getzep/graphiti, « Build Real-Time Knowledge Graphs for AI
+    Agents ») est la couche de mémoire temporelle posée sous des agents ; son
+    répertoire server/ est décrit par le README du dépôt comme « a reference
+    REST service for the Graphiti API. The service uses FastAPI ».
+    L'absence d'authentification n'est pas un réglage manqué, c'est une
+    propriété assumée du produit, écrite verbatim dans les deux README. Celui
+    du dépôt : « The reference servers have no authentication, no
+    authorization, and no prompt-injection protection. These omissions are
+    intentional. Do not expose the reference servers to an untrusted
+    network. », puis « The servers do not authenticate callers. Any caller can
+    read, change, or delete data in any group_id. ». Celui du serveur
+    (server/README.md) : « The server has no authentication, no authorization,
+    and no prompt-injection protection. These omissions are intentional. Any
+    caller can read, change, or delete all graph data. »
+    Le code le confirme ligne à ligne. server/graph_service/main.py construit
+    « app = FastAPI(lifespan=lifespan) » — aucun autre argument nommé, donc ni
+    docs_url ni openapi_url désactivés, et aucune affectation app.openapi_url
+    ailleurs —, puis « app.include_router(retrieve.router) » et
+    « app.include_router(ingest.router) », sans préfixe. Le module ne porte
+    aucun Depends( de sécurité, aucun schéma de sécurité, aucun add_middleware
+    ni @app.middleware. La seule dépendance des routes est
+    « ZepGraphitiDep = Annotated[ZepGraphiti, Depends(get_graphiti)] », qui
+    ouvre un client de base de données et ne regarde pas l'appelant.
+    GET /healthcheck rend « JSONResponse(content={'status': 'healthy'},
+    status_code=200) » : générique, et c'est pour cela que ce template ne
+    l'interroge pas. La signature produit est le jeu de chemins que
+    GET /openapi.json déclare ensemble — /get-memory, /entity-edge/{uuid},
+    /episodes/{group_id} et /clear —, une combinaison qu'aucune autre
+    application FastAPI ne sert.
+    Relevé sur une réplique : code amont intact (server/graph_service du
+    commit 736cc2a1bf96, 2026-12-01), graphiti-core 0.32.1 installé depuis
+    PyPI, FastAPI 0.165.0, uvicorn sur 127.0.0.1. Le seul bouchon est le
+    bootstrap de la base dans le lifespan, hors du graphe des routes : sans
+    Neo4j, uvicorn ne démarre pas. GET /healthcheck rend 200,
+    application/json, 20 octets, {"status":"healthy"}. GET /openapi.json rend
+    200, application/json, 8129 octets, et son document s'ouvre sur
+    {"openapi":"3.1.0","info":{"title":"FastAPI","version":"0.1.0"},"paths":{
+    — title et version sont les valeurs par défaut de FastAPI, puisque le
+    constructeur n'en passe aucune, donc elles ne nomment personne. Ses dix
+    chemins, dans l'ordre des deux include_router puis de la route posée en
+    ligne, sont /search, /entity-edge/{uuid} (get et delete),
+    /episodes/{group_id}, /get-memory, /messages, /entity-node,
+    /group/{group_id}, /episode/{uuid}, /clear et /healthcheck. components ne
+    porte que les modèles de requête — AddEntityNodeRequest,
+    AddMessagesRequest, GetMemoryRequest, Message, SearchQuery, plus les deux
+    modèles de validation de FastAPI : aucun handler n'annote son type de
+    retour, donc FastAPI ne déduit pas de response_model et SearchResults,
+    FactResult ou Result ne figurent pas dans le schéma.
+    La seconde lecture est celle qui prouve que le plan de données répond à
+    l'anonyme, et non la seule page de schéma. GET /entity-edge/{uuid} appelle
+    ZepGraphiti.get_entity_edge, dont le code est « try: edge = await
+    EntityEdge.get_by_uuid(self.driver, uuid) ... except EdgeNotFoundError as
+    e: raise HTTPException(status_code=404, detail=e.message) from e »
+    (server/graph_service/zep_graphiti.py). Le message vient de
+    graphiti_core/errors.py, « class EdgeNotFoundError(GraphitiError) » dont
+    l'initialiseur écrit « self.message = f'edge {uuid} not found' » ; il est
+    levé par EntityEdge.get_by_uuid sur « if len(edges) == 0: raise
+    EdgeNotFoundError(uuid) », après une requête MATCH en lecture
+    (« routing_='r' »). La branche d'interface alternative ne s'applique pas
+    aux deux moteurs que server/graph_service/config.py admet : db_backend ne
+    vaut que 'neo4j' ou 'falkordb', et ni Neo4jDriver ni FalkorDriver
+    n'affectent graph_operations_interface, qui reste à None sur GraphDriver.
+    Relevé sur la même réplique, EntityEdge.get_by_uuid forcé sur sa branche
+    « non trouvée » : GET /entity-edge/graphiti-exposure-probe rend 404,
+    application/json, 51 octets, {"detail":"edge graphiti-exposure-probe not
+    found"}. L'identifiant demandé ne peut pas exister — un uuid d'arête est
+    produit par uuid4(), jamais ce libellé — donc la sonde ne lit aucune
+    donnée : elle constate seulement que le handler s'est exécuté pour un
+    appelant sans identité. Le 404 du routeur FastAPI sur un chemin inconnu,
+    lui, est {"detail":"Not Found"} : les deux corps ne se confondent pas.
+    Hôte et port. Le Dockerfile porte « ENV PORT=8000 » et « CMD ["uv", "run",
+    "--no-sync", "uvicorn", "graph_service.main:app", "--host", "0.0.0.0",
+    "--port", "8000"] » — toutes les interfaces dans le conteneur — mais le
+    docker-compose.yml du dépôt publie « - "127.0.0.1:8000:8000" ».
+    L'exposition survient quand l'opérateur suit l'indication de
+    server/README.md : « To expose the server on all interfaces, run Uvicorn
+    with --host 0.0.0.0 or change the host-side port mapping in Docker
+    Compose; the server has no authentication. », ou publie le port autrement.
+    Limites. Une instance dont /openapi.json serait coupé par un intermédiaire
+    ne donne pas de constat, et une instance dont la base est injoignable rend
+    500 sur /entity-edge/{uuid} au lieu du 404 : les deux cas sont des faux
+    négatifs assumés. GET /episodes/{group_id} n'est pas interrogé — il lit la
+    mémoire indexée, et son paramètre last_n est requis sans valeur par défaut
+    (422 sans lui).
+  impact: |
+    Le constat est que la mémoire d'agents d'un exploitant est en écriture et
+    en effacement pour n'importe qui, sur la même surface sans identité que
+    les deux lectures de ce template.
+    Toutes les routes du produit partagent la dépendance qui n'examine pas
+    l'appelant. POST /clear appelle « clear_data(graphiti.driver) » puis
+    reconstruit les index et rend « Result(message='Graph cleared',
+    success=True) » : un appel anonyme efface le graphe entier.
+    DELETE /group/{group_id} supprime arêtes, nœuds et épisodes d'un groupe un
+    à un, DELETE /episode/{uuid} en supprime un épisode, DELETE
+    /entity-edge/{uuid} une arête. Dans l'autre sens, POST /messages met en
+    file « add_messages_task » et rend « Result(message='Messages added to
+    processing queue', success=True) » — 202 — et POST /entity-node écrit un
+    nœud nommé : un anonyme injecte donc dans le graphe que les agents de
+    l'exploitant relisent ensuite comme leur propre mémoire, ce que le README
+    du dépôt dit lui-même en notant que « The servers do not detect or block
+    prompt injection. The servers send episode content and tool input to the
+    configured LLM without a filter. »
+    En lecture, POST /search et POST /get-memory rendent des FactResult —
+    uuid, name, fact, valid_at, invalid_at, created_at, expired_at,
+    source_node_uuid, target_node_uuid, episodes — donc les faits extraits des
+    conversations, et GET /episodes/{group_id} les épisodes bruts d'un groupe.
+    Ces deux routes font en outre travailler le LLM et l'embedder configurés
+    aux frais de l'exploitant. Aucune n'est appelée par ce template.
+  remediation: |
+    Il n'y a pas d'authentification à activer : le serveur de référence n'en a
+    pas, c'est une propriété assumée, et le dépôt écarte explicitement les
+    correctifs qui en ajouteraient (« Pull requests that add authentication,
+    authorization, or prompt-injection filters to the reference servers are
+    also out of scope »). La fermeture passe donc par ce qui entoure le
+    service.
+    Dans l'immédiat, ne pas publier le port 8000 sur une interface non
+    maîtrisée : revenir au mappage du docker-compose du dépôt,
+    « 127.0.0.1:8000:8000 », ou lancer uvicorn sur --host 127.0.0.1. Quand le
+    service doit rester atteignable de l'extérieur, le placer derrière un
+    reverse proxy qui authentifie toutes ses routes — pas seulement les POST
+    et DELETE : /search, /get-memory et /episodes/{group_id} lisent la
+    mémoire.
+    Pour la suite, le README du dépôt donne les deux options de production :
+    utiliser la bibliothèque graphiti-core dans son propre service, qui
+    fournit alors « authentication, authorization, tenant isolation, and input
+    controls », ou passer par Zep. Vérifier aussi les identifiants de base de
+    données, les exemples de compose du dépôt employant ceux par défaut
+    (NEO4J_PASSWORD=${NEO4J_PASSWORD:-password}).
+    Après une exposition, considérer le graphe comme lu et comme modifiable
+    par un tiers : relire les épisodes et les nœuds d'entité pour y repérer ce
+    que l'opérateur n'a pas écrit, puisqu'un épisode injecté est relu par les
+    agents comme de la mémoire légitime, et traiter les faits du graphe comme
+    divulgués. Vérifier enfin depuis l'extérieur que GET /openapi.json et
+    GET /entity-edge/<identifiant quelconque> ne répondent plus.
+  reference:
+    - https://github.com/getzep/graphiti
+    - https://github.com/getzep/graphiti/blob/main/README.md
+    - https://github.com/getzep/graphiti/blob/main/server/README.md
+    - https://github.com/getzep/graphiti/blob/main/server/graph_service/main.py
+    - https://github.com/getzep/graphiti/blob/main/server/graph_service/routers/retrieve.py
+    - https://github.com/getzep/graphiti/blob/main/server/graph_service/routers/ingest.py
+    - https://github.com/getzep/graphiti/blob/main/server/graph_service/zep_graphiti.py
+    - https://github.com/getzep/graphiti/blob/main/server/graph_service/config.py
+    - https://github.com/getzep/graphiti/blob/main/graphiti_core/errors.py
+    - https://github.com/getzep/graphiti/blob/main/Dockerfile
+    - https://github.com/getzep/graphiti/blob/main/docker-compose.yml
+  metadata:
+    max-request: 2
+    vendor: getzep
+    product: graphiti
+  tags: ai,llm,agent,memory,graphiti,getzep,exposure,unauth
+
+http:
+  # Deux lectures, toutes deux en GET, et chacune porte une moitié du constat.
+  #
+  # GET /openapi.json nomme le produit : FastAPI(lifespan=lifespan) ne
+  # désactive pas openapi_url, donc le document est servi, et son jeu de
+  # chemins — /get-memory, /entity-edge/{uuid}, /episodes/{group_id} et
+  # /clear ensemble — n'appartient qu'à Graphiti. Mais c'est une page de
+  # schéma : elle ne prouve pas qu'un handler s'exécute pour un anonyme.
+  #
+  # GET /entity-edge/graphiti-exposure-probe le prouve. L'identifiant demandé
+  # ne peut pas exister — un uuid d'arête vient de uuid4(), jamais de ce
+  # libellé —, donc la sonde ne lit rien : EntityEdge.get_by_uuid fait une
+  # requête MATCH en lecture (routing_='r'), n'en tire aucune arête, lève
+  # EdgeNotFoundError, et get_entity_edge la rend en 404. Le handler a donc
+  # tourné, dépendance résolue et base joignable, pour un appelant sans
+  # identité.
+  #
+  # GET /healthcheck n'est pas interrogé : {"status":"healthy"} est la sonde
+  # de n'importe quel service.
+  #
+  # En lecture seule, et strictement. Le même serveur sert POST /clear, qui
+  # appelle clear_data(graphiti.driver) et efface le graphe entier, DELETE
+  # /group/{group_id} et DELETE /episode/{uuid}, qui suppriment de la
+  # mémoire, DELETE /entity-edge/{uuid}, qui supprime l'arête que la sonde
+  # lit, et POST /messages comme POST /entity-node, qui injectent dans le
+  # graphe relu par les agents. POST /search et POST /get-memory ne sont pas
+  # joints non plus : ils rendent les faits extraits des conversations et font
+  # travailler le LLM de l'exploitant. Signaler une exposition ne demande d'en
+  # toucher aucun.
+  - method: GET
+    path:
+      - "{{BaseURL}}/openapi.json"
+      - "{{BaseURL}}/entity-edge/graphiti-exposure-probe"
+
+    # req-condition accumule body_N et status_code_N pour que la preuve porte
+    # sur les deux réponses à la fois. Sans lui, le document de schéma
+    # conclurait seul — or il ne dit rien de ce qu'un handler fait d'un
+    # appelant anonyme.
+    req-condition: true
+
+    matchers:
+      - type: dsl
+        name: graphiti-server
+        condition: and
+        dsl:
+          # L'enveloppe du document OpenAPI, ancrée au début du corps détouré :
+          # get_openapi() pose "openapi" puis "info" dans cet ordre. Le numéro
+          # de version du schéma n'est pas contraint au-delà du triplet — il
+          # vaut 3.1.0 avec les FastAPI que server/pyproject.toml exige
+          # (fastapi>=0.115.0) et 3.0.2 sur les lignées antérieures. info
+          # n'est pas lu plus loin : title "FastAPI" et version "0.1.0" sont
+          # les valeurs par défaut du constructeur, elles ne nomment personne.
+          # L'ancrage écarte un document de supervision qui recopierait le
+          # schéma sous une clé à lui ; les \s* absorbent l'intermédiaire qui
+          # réindente ce que FastAPI sérialise compact.
+          - 'status_code_1 == 200 && regex("^\\{\\s*\"openapi\"\\s*:\\s*\"3\\.[0-9]+\\.[0-9]+\"\\s*,\\s*\"info\"\\s*:\\s*\\{", trim_space(body_1))'
+
+          # Et le jeu de chemins, qui est la signature produit. Les quatre
+          # sont exigés ensemble, guillemets compris, donc comme clés de
+          # l'objet paths et non comme mots croisés ailleurs : /get-memory est
+          # la route de lecture de mémoire des routeurs retrieve, /clear celle
+          # qui efface tout, et les deux chemins paramétrés portent le nom
+          # exact de leur paramètre tel que FastAPI le réécrit depuis la
+          # signature du handler — {uuid} et {group_id}. Aucun n'est
+          # discriminant seul ; leur conjonction l'est.
+          - 'contains(body_1, "\"/get-memory\"") && contains(body_1, "\"/entity-edge/{uuid}\"") && contains(body_1, "\"/episodes/{group_id}\"") && contains(body_1, "\"/clear\"")'
+
+          # Le plan de données a répondu à l'anonyme. Le corps est celui que
+          # FastAPI sérialise pour HTTPException(status_code=404,
+          # detail=e.message), et la phrase est le f-string de
+          # EdgeNotFoundError, « edge {uuid} not found », autour de
+          # l'identifiant que la sonde a demandé. Ancré aux deux bouts : c'est
+          # l'objet entier, à une seule clé. Le 404 du routeur sur un chemin
+          # inconnu — {"detail":"Not Found"} — ne passe donc pas, et un hôte
+          # qui renverrait le chemin demandé ne composerait pas la phrase.
+          # Le statut fait le reste : une instance placée derrière un proxy
+          # authentifiant rend 401 ou 403 ici, jamais ce 404.
+          - 'status_code_2 == 404 && regex("^\\{\\s*\"detail\"\\s*:\\s*\"edge graphiti-exposure-probe not found\"\\s*\\}$", trim_space(body_2))'
+
+    # Pas d'extracteur, et c'est délibéré. /openapi.json ne porte rien qui
+    # appartienne à l'instance : son titre et sa version sont les valeurs par
+    # défaut de FastAPI, et ses chemins sont les mêmes sur tout déploiement.
+    # Le corps de la sonde ne renvoie que l'identifiant que le template a
+    # lui-même envoyé. Ce qui nommerait l'exploitant — ses group_id, ses
+    # épisodes, ses faits — ne se lit que sur les routes que ce template
+    # refuse de joindre.

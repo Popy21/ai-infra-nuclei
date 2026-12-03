@@ -60936,3 +60936,528 @@ def test_fastgpt_matcher_compiles_and_fires_against_a_live_server():
             (200, OPENWEBUI_CONFIG_SIGNUP_OPEN_BODY, "Open WebUI")):
         _, hits = scan(status, payload)
         assert hits == [], (why, status, payload[:120], hits)
+
+
+# --------------------------------------------------------------------------
+# Graphiti ne cache pas son absence d'authentification : elle est écrite dans
+# les deux README du dépôt (« The reference servers have no authentication, no
+# authorization, and no prompt-injection protection »), et le code la confirme
+# — « app = FastAPI(lifespan=lifespan) », deux include_router sans préfixe,
+# aucun Depends( de sécurité, aucun middleware. Le constat n'est donc pas un
+# drapeau à lire mais une surface à reconnaître, et le piège est double.
+#
+# GET /healthcheck rend {"status":"healthy"} : la sonde de n'importe quel
+# service, que le template n'interroge pas. Et GET /openapi.json, qui porte la
+# signature produit — /get-memory, /entity-edge/{uuid}, /episodes/{group_id}
+# et /clear ensemble —, n'est qu'une page de schéma : elle ne dit pas qu'un
+# handler s'exécute pour un anonyme. C'est la sonde sur
+# /entity-edge/graphiti-exposure-probe qui le dit, par le 404 que
+# EdgeNotFoundError compose après une requête MATCH en lecture.
+
+GRAPHITI_TEMPLATE = os.path.join(TEMPLATES_DIR, "exposure",
+                                 "graphiti-server-exposed.yaml")
+
+GRAPHITI_OPENAPI_ROUTE = "/openapi.json"
+GRAPHITI_PROBE_ROUTE = "/entity-edge/graphiti-exposure-probe"
+
+# Verbatim, réplique : l'en-tête du document de GET /openapi.json, jusqu'à
+# l'accolade de paths. title et version sont les valeurs par défaut de FastAPI
+# — le constructeur n'en passe aucune — donc le matcher ne les lit pas.
+GRAPHITI_OPENAPI_HEAD = (
+    '{"openapi":"3.1.0","info":{"title":"FastAPI","version":"0.1.0"},"paths":{')
+
+# Verbatim, réplique : les dix chemins du document, dans l'ordre où
+# get_openapi() les pose — le routeur retrieve, puis ingest (dont le DELETE
+# rejoint la clé /entity-edge/{uuid} déjà créée par le GET), puis la route
+# posée en ligne sur l'application —, avec leurs méthodes, leurs résumés et
+# leurs operationId. Ce qui suit chaque operationId dans le document réel
+# (requestBody, responses, puis components : 8129 octets en tout) n'est pas
+# recopié, le matcher ne lisant que les clés de paths.
+GRAPHITI_OPENAPI_PATHS = (
+    ("/search", (("post", "Search", "search_search_post"),)),
+    ("/entity-edge/{uuid}",
+     (("get", "Get Entity Edge", "get_entity_edge_entity_edge__uuid__get"),
+      ("delete", "Delete Entity Edge",
+       "delete_entity_edge_entity_edge__uuid__delete"))),
+    ("/episodes/{group_id}",
+     (("get", "Get Episodes", "get_episodes_episodes__group_id__get"),)),
+    ("/get-memory", (("post", "Get Memory", "get_memory_get_memory_post"),)),
+    ("/messages", (("post", "Add Messages", "add_messages_messages_post"),)),
+    ("/entity-node",
+     (("post", "Add Entity Node", "add_entity_node_entity_node_post"),)),
+    ("/group/{group_id}",
+     (("delete", "Delete Group", "delete_group_group__group_id__delete"),)),
+    ("/episode/{uuid}",
+     (("delete", "Delete Episode", "delete_episode_episode__uuid__delete"),)),
+    ("/clear", (("post", "Clear", "clear_clear_post"),)),
+    ("/healthcheck", (("get", "Healthcheck", "healthcheck_healthcheck_get"),)),
+)
+
+
+def graphiti_openapi(paths=GRAPHITI_OPENAPI_PATHS, head=GRAPHITI_OPENAPI_HEAD):
+    """Le document, composé depuis l'en-tête et les chemins relevés."""
+    items = []
+    for path, operations in paths:
+        items.append('"%s":{%s}' % (path, ",".join(
+            '"%s":{"summary":"%s","operationId":"%s"}' % operation
+            for operation in operations)))
+    return head + ",".join(items) + "}}"
+
+
+GRAPHITI_OPENAPI_BODY = graphiti_openapi()
+
+# Verbatim, réplique : le 404 de GET /entity-edge/graphiti-exposure-probe,
+# 51 octets — HTTPException(status_code=404, detail=e.message) où le message
+# est le f-string d'EdgeNotFoundError. Puis le 404 que le routeur FastAPI rend
+# sur un chemin qu'il ne monte pas, et le corps de /healthcheck, que le
+# template n'interroge pas.
+GRAPHITI_PROBE_404_BODY = '{"detail":"edge graphiti-exposure-probe not found"}'
+GRAPHITI_ROUTER_404_BODY = '{"detail":"Not Found"}'
+GRAPHITI_HEALTHCHECK_BODY = '{"status":"healthy"}'
+
+# Composé : un FastAPI antérieur à 0.99 écrit OpenAPI 3.0.2, et un déploiement
+# qui renommerait l'application changerait info sans toucher aux chemins.
+GRAPHITI_OPENAPI_30_BODY = GRAPHITI_OPENAPI_BODY.replace(
+    '"openapi":"3.1.0"', '"openapi":"3.0.2"', 1)
+GRAPHITI_RENAMED_OPENAPI_BODY = graphiti_openapi(
+    head='{"openapi":"3.1.0","info":{"title":"Memory API","version":"2.4.0"},'
+         '"paths":{')
+
+# Les corps relevés réindentés par un intermédiaire.
+GRAPHITI_REINDENTED_OPENAPI_BODY = json.dumps(
+    json.loads(GRAPHITI_OPENAPI_BODY), indent=2)
+GRAPHITI_REINDENTED_PROBE_BODY = json.dumps(
+    json.loads(GRAPHITI_PROBE_404_BODY), indent=2)
+
+# Le schéma recopié sous une clé par une supervision, et cité dans une page.
+GRAPHITI_QUOTED_OPENAPI_BODY = (
+    '{"graphiti":%s,"checked_at":0}' % GRAPHITI_OPENAPI_BODY)
+GRAPHITI_QUOTED_IN_HTML_BODY = (
+    "<html><body><pre>%s</pre></body></html>" % GRAPHITI_OPENAPI_BODY)
+
+# Composé : un schéma amputé de la moitié de la signature — /clear et
+# /healthcheck sont des noms que n'importe quelle application sert — et le
+# schéma d'une autre application FastAPI.
+GRAPHITI_PARTIAL_OPENAPI_BODY = graphiti_openapi(paths=tuple(
+    item for item in GRAPHITI_OPENAPI_PATHS
+    if item[0] in ("/clear", "/healthcheck")))
+OTHER_FASTAPI_OPENAPI_BODY = graphiti_openapi(paths=(
+    ("/health", (("get", "Health", "health_health_get"),)),
+    ("/predict", (("post", "Predict", "predict_predict_post"),)),
+    ("/clear", (("post", "Clear", "clear_clear_post"),)),
+))
+
+# Composé : ce que la sonde rencontrerait ailleurs. Un hôte qui renverrait le
+# chemin demandé sans composer la phrase ; le 404 d'une autre arête, qu'un
+# scan antérieur aurait pu citer ; le 401 d'un proxy authentifiant ; le 500
+# d'une instance dont la base est injoignable.
+GRAPHITI_ECHO_PROBE_BODY = '{"detail":"graphiti-exposure-probe"}'
+GRAPHITI_OTHER_EDGE_404_BODY = (
+    '{"detail":"edge 4b7a1c3e-2f58-4d6a-9e01-8c5f3a7b2d94 not found"}')
+GRAPHITI_UNAUTHORIZED_BODY = '{"detail":"Unauthorized"}'
+GRAPHITI_DRIVER_ERROR_BODY = '{"detail":"Internal Server Error"}'
+
+
+def graphiti_block():
+    doc = load(GRAPHITI_TEMPLATE)
+    blocks = [b for b in (doc.get("http") or [])
+              if "{{BaseURL}}%s" % GRAPHITI_PROBE_ROUTE in (b.get("path") or [])]
+    assert blocks, (
+        "le template n'interroge pas /entity-edge/<identifiant impossible> — "
+        "c'est pourtant la seule des deux lectures qui prouve qu'un handler "
+        "s'exécute pour un appelant sans identité"
+    )
+    return blocks[0]
+
+
+def graphiti_fires(openapi=(200, GRAPHITI_OPENAPI_BODY),
+                   probe=(404, GRAPHITI_PROBE_404_BODY)):
+    """
+    Range les réponses dans l'ordre des chemins déclarés par le template :
+    c'est cet ordre qui donne son numéro à chaque body_N sous req-condition.
+    """
+    scenario = {GRAPHITI_OPENAPI_ROUTE: openapi, GRAPHITI_PROBE_ROUTE: probe}
+    block = graphiti_block()
+    matchers = block.get("matchers") or []
+    assert matchers, "bloc sans matcher"
+    responses = []
+    for target in block.get("path") or []:
+        route = target.replace("{{BaseURL}}", "")
+        assert route in scenario, (
+            f"le template interroge un chemin non prévu : {route}")
+        responses.append(scenario[route])
+    verdicts = [dsl_matcher_hits(m, responses) for m in matchers
+                if m.get("type") == "dsl"]
+    assert verdicts, "aucun matcher dsl : les deux réponses ne sont pas liées"
+    if block.get("matchers-condition") == "or":
+        return any(verdicts)
+    return all(verdicts)
+
+
+def test_graphiti_fixtures_hold_what_the_replica_returned():
+    """
+    Le document composé doit rendre l'en-tête relevé octet pour octet, et les
+    dix chemins dans l'ordre et avec les méthodes relevés — c'est ce qui
+    autorise à composer avec lui les variantes que la réplique n'a pas
+    rendues.
+    """
+    assert GRAPHITI_OPENAPI_BODY.startswith(GRAPHITI_OPENAPI_HEAD)
+    document = json.loads(GRAPHITI_OPENAPI_BODY)
+    assert document["openapi"] == "3.1.0"
+    assert document["info"] == {"title": "FastAPI", "version": "0.1.0"}, (
+        "FastAPI(lifespan=lifespan) ne passe ni title ni version : le document "
+        "porte les valeurs par défaut du constructeur"
+    )
+    assert list(document["paths"]) == [
+        "/search", "/entity-edge/{uuid}", "/episodes/{group_id}",
+        "/get-memory", "/messages", "/entity-node", "/group/{group_id}",
+        "/episode/{uuid}", "/clear", "/healthcheck"], list(document["paths"])
+    assert {path: sorted(item) for path, item in document["paths"].items()} == {
+        "/search": ["post"],
+        "/entity-edge/{uuid}": ["delete", "get"],
+        "/episodes/{group_id}": ["get"],
+        "/get-memory": ["post"],
+        "/messages": ["post"],
+        "/entity-node": ["post"],
+        "/group/{group_id}": ["delete"],
+        "/episode/{uuid}": ["delete"],
+        "/clear": ["post"],
+        "/healthcheck": ["get"],
+    }
+    assert list(document["paths"]["/entity-edge/{uuid}"]) == ["get", "delete"], (
+        "le GET du routeur retrieve crée la clé, le DELETE du routeur ingest "
+        "la rejoint : c'est l'ordre des deux include_router"
+    )
+    assert len(GRAPHITI_PROBE_404_BODY.encode("utf-8")) == 51, (
+        "le Content-Length relevé sur la sonde")
+    assert len(GRAPHITI_HEALTHCHECK_BODY.encode("utf-8")) == 20
+
+
+def test_graphiti_probe_reads_a_schema_and_an_edge_that_cannot_exist():
+    doc = load(GRAPHITI_TEMPLATE)
+    requested = set()
+    for block in (doc.get("http") or []):
+        assert block.get("method", "GET") == "GET", (
+            "les deux lectures sont des GET : le template ne doit rien "
+            "envoyer à une instance qu'il découvre — POST /clear efface le "
+            "graphe entier"
+        )
+        assert not block.get("raw"), (
+            "aucune requête brute : il n'y a pas de corps à envoyer")
+        for path in (block.get("path") or []):
+            requested.add(path.replace("{{BaseURL}}", ""))
+
+    assert requested == {GRAPHITI_OPENAPI_ROUTE, GRAPHITI_PROBE_ROUTE}, (
+        f"deux lectures, et seulement elles — {sorted(requested)}")
+
+    for forbidden, why in (
+        ("/clear", "POST /clear appelle clear_data(graphiti.driver) et efface "
+                   "le graphe entier"),
+        ("/messages", "POST /messages met un épisode en file et l'injecte "
+                      "dans le graphe que les agents relisent"),
+        ("/entity-node", "POST /entity-node écrit un nœud nommé"),
+        ("/group/", "DELETE /group/{group_id} supprime arêtes, nœuds et "
+                    "épisodes du groupe"),
+        ("/episode/", "DELETE /episode/{uuid} supprime un épisode"),
+        ("/episodes/", "GET /episodes/{group_id} lit la mémoire indexée"),
+        ("/search", "POST /search rend les faits extraits des conversations "
+                    "et fait travailler le LLM de l'exploitant"),
+        ("/get-memory", "POST /get-memory fait de même"),
+        ("/healthcheck", "{\"status\":\"healthy\"} est la sonde de n'importe "
+                         "quel service : la lire n'ajoute rien"),
+    ):
+        for route in requested:
+            assert forbidden not in route, f"{route} : {why}"
+
+    assert GRAPHITI_PROBE_ROUTE.endswith("graphiti-exposure-probe"), (
+        "l'identifiant demandé doit être un libellé qu'un uuid d'arête ne "
+        "peut pas valoir : EntityEdge les produit par uuid4(), donc la sonde "
+        "ne peut rien lire"
+    )
+    assert graphiti_block().get("req-condition") is True, (
+        "sans req-condition, le document de schéma conclurait seul — or il ne "
+        "dit rien de ce qu'un handler fait d'un appelant anonyme"
+    )
+    meta = (load(GRAPHITI_TEMPLATE).get("info") or {}).get("metadata") or {}
+    assert meta.get("vendor") == "getzep"
+    assert meta.get("product") == "graphiti"
+    assert meta.get("max-request") == 2
+
+
+def test_graphiti_matcher_needs_the_product_path_set_and_the_live_handler():
+    block = graphiti_block()
+    matchers = block.get("matchers") or []
+    assert [m.get("type") for m in matchers] == ["dsl"], (
+        "un matcher de statut seul ne séparerait rien : les deux réponses ont "
+        "des codes différents et c'est leur conjonction qui est lue"
+    )
+    matcher = matchers[0]
+    assert matcher.get("condition") == "and", (
+        "les trois expressions doivent toutes passer : l'enveloppe OpenAPI "
+        "est celle de toute application FastAPI, et aucun des quatre chemins "
+        "ne nomme Graphiti à lui seul"
+    )
+    expressions = matcher.get("dsl") or []
+    assert len(expressions) == 3
+    joined = " ".join(expressions)
+    for key in ('\\"/get-memory\\"', '\\"/entity-edge/{uuid}\\"',
+                '\\"/episodes/{group_id}\\"', '\\"/clear\\"',
+                "edge graphiti-exposure-probe not found"):
+        assert key in joined, f"le matcher perd {key}"
+    assert '"FastAPI"' not in joined and "0.1.0" not in joined, (
+        "title et version sont les valeurs par défaut du constructeur : les "
+        "exiger ferait manquer tout déploiement qui renomme l'application, "
+        "sans rien ajouter à la signature"
+    )
+    assert "healthy" not in joined, (
+        "/healthcheck n'est pas lu, et son corps n'a rien à faire dans le "
+        "matcher"
+    )
+
+    for openapi, probe, why in (
+        ((200, GRAPHITI_OPENAPI_BODY), (404, GRAPHITI_PROBE_404_BODY),
+         "l'instance relevée"),
+        ((200, GRAPHITI_OPENAPI_30_BODY), (404, GRAPHITI_PROBE_404_BODY),
+         "un FastAPI qui écrit OpenAPI 3.0.2"),
+        ((200, GRAPHITI_RENAMED_OPENAPI_BODY), (404, GRAPHITI_PROBE_404_BODY),
+         "un déploiement qui renomme l'application"),
+        ((200, GRAPHITI_REINDENTED_OPENAPI_BODY),
+         (404, GRAPHITI_REINDENTED_PROBE_BODY),
+         "les deux corps réindentés par un intermédiaire"),
+        ((200, GRAPHITI_OPENAPI_BODY + "\n"),
+         (404, GRAPHITI_PROBE_404_BODY + "\n"),
+         "un saut de ligne final"),
+    ):
+        assert graphiti_fires(openapi=openapi, probe=probe), (
+            f"le template ne reconnaît pas {why}")
+
+    for openapi, probe, why in (
+        ((200, GRAPHITI_PARTIAL_OPENAPI_BODY), (404, GRAPHITI_PROBE_404_BODY),
+         "un schéma réduit à /clear et /healthcheck, deux noms que n'importe "
+         "quelle application sert"),
+        ((200, OTHER_FASTAPI_OPENAPI_BODY), (404, GRAPHITI_PROBE_404_BODY),
+         "le schéma d'une autre application FastAPI"),
+        ((200, GRAPHITI_QUOTED_OPENAPI_BODY), (404, GRAPHITI_PROBE_404_BODY),
+         "le schéma recopié sous une clé par une supervision"),
+        ((200, GRAPHITI_QUOTED_IN_HTML_BODY), (404, GRAPHITI_PROBE_404_BODY),
+         "une page qui cite le schéma"),
+        ((200, ""), (404, GRAPHITI_PROBE_404_BODY), "un schéma vide"),
+        ((200, GRAPHITI_OPENAPI_BODY), (404, GRAPHITI_ROUTER_404_BODY),
+         "le 404 que le routeur FastAPI rend sur un chemin qu'il ne monte pas"),
+        ((200, GRAPHITI_OPENAPI_BODY), (404, GRAPHITI_ECHO_PROBE_BODY),
+         "un hôte qui renvoie le chemin demandé sans composer la phrase"),
+        ((200, GRAPHITI_OPENAPI_BODY), (404, GRAPHITI_OTHER_EDGE_404_BODY),
+         "le 404 d'une autre arête, que la sonde n'a pas demandée"),
+        ((200, GRAPHITI_OPENAPI_BODY), (404, ""), "une sonde sans corps"),
+    ):
+        assert not graphiti_fires(openapi=openapi, probe=probe), (
+            f"le template conclut sur {why}")
+
+
+def test_graphiti_schema_alone_does_not_prove_a_handler_answered():
+    """
+    /openapi.json est une page de schéma : elle est servie par la même
+    application, mais elle ne fait tourner aucun handler. Une instance dont le
+    plan de données est fermé — un proxy qui authentifie les routes — ou dont
+    la base est injoignable rend donc le schéma puis autre chose que le 404
+    d'EdgeNotFoundError, et le template doit rester silencieux.
+    """
+    for status, body, why in (
+        (401, GRAPHITI_UNAUTHORIZED_BODY,
+         "un proxy qui authentifie le plan de données"),
+        (403, '{"detail":"Forbidden"}', "un proxy qui le refuse"),
+        (500, GRAPHITI_DRIVER_ERROR_BODY,
+         "une instance dont la base de données est injoignable : "
+         "EntityEdge.get_by_uuid lève avant EdgeNotFoundError"),
+        (200, GRAPHITI_PROBE_404_BODY,
+         "un intermédiaire qui rend 200 sur tout en recopiant le corps"),
+    ):
+        assert not graphiti_fires(probe=(status, body)), (
+            f"le template conclut sur le seul schéma — {why}")
+
+    assert not graphiti_fires(openapi=(401, GRAPHITI_UNAUTHORIZED_BODY),
+                              probe=(401, GRAPHITI_UNAUTHORIZED_BODY)), (
+        "une instance entièrement fermée n'est pas une exposition")
+    assert not graphiti_fires(openapi=(404, GRAPHITI_ROUTER_404_BODY)), (
+        "un déploiement dont /openapi.json est coupé ne donne pas de constat "
+        "— c'est un faux négatif assumé, pas une raison de conclure sur la "
+        "seule sonde"
+    )
+
+
+def test_graphiti_states_what_the_product_itself_documents():
+    info = load(GRAPHITI_TEMPLATE)["info"]
+    description = re.sub(r"\s+", " ", info["description"])
+    for quote in (
+            "The reference servers have no authentication, no authorization, "
+            "and no prompt-injection protection.",
+            "The server has no authentication, no authorization, and no "
+            "prompt-injection protection.",
+            "a reference REST service for the Graphiti API. The service uses "
+            "FastAPI",
+            "Any caller can read, change, or delete data in any group_id.",
+            "app = FastAPI(lifespan=lifespan)",
+            "app.include_router(retrieve.router)",
+            "raise HTTPException(status_code=404, detail=e.message) from e",
+            "self.message = f'edge {uuid} not found'",
+            "if len(edges) == 0: raise EdgeNotFoundError(uuid)",
+            "ENV PORT=8000",
+            '- "127.0.0.1:8000:8000"',
+            "To expose the server on all interfaces, run Uvicorn with --host "
+            "0.0.0.0 or change the host-side port mapping"):
+        assert quote in description, (
+            f"ce qui fonde le constat est relevé à la source — {quote}")
+    for marker in ('{"status":"healthy"}', "8129 octets", "51 octets",
+                   '{"detail":"edge graphiti-exposure-probe not found"}',
+                   '{"detail":"Not Found"}', "graph_operations_interface",
+                   "routing_='r'"):
+        assert marker in description, (
+            f"ce qui décide de la forme du matcher — {marker}")
+    assert "Relevé sur une réplique" in description, (
+        "le template dit où s'arrête ce qui a été observé")
+    assert "Limites." in description, (
+        "les faux négatifs assumés — /openapi.json coupé, base injoignable — "
+        "sont dits"
+    )
+
+    impact = re.sub(r"\s+", " ", info["impact"])
+    for marker in ("clear_data(graphiti.driver)",
+                   "Result(message='Graph cleared', success=True)",
+                   "DELETE /group/{group_id}", "POST /entity-node",
+                   "source_node_uuid",
+                   "The servers do not detect or block prompt injection."):
+        assert marker in impact, f"l'impact relevé dans le code — {marker}"
+
+    remediation = re.sub(r"\s+", " ", info["remediation"])
+    assert "Il n'y a pas d'authentification à activer" in remediation, (
+        "le serveur de référence n'en a pas : proposer d'en activer une "
+        "enverrait l'exploitant chercher un réglage qui n'existe pas"
+    )
+    for marker in ("127.0.0.1:8000:8000", "reverse proxy", "graphiti-core",
+                   "Zep"):
+        assert marker in remediation, f"la remédiation perd {marker}"
+    assert info["severity"] == "high"
+
+
+def test_graphiti_has_no_extractor_and_says_why():
+    extractors = [e for block in (load(GRAPHITI_TEMPLATE).get("http") or [])
+                  for e in (block.get("extractors") or [])]
+    assert extractors == [], (
+        "/openapi.json ne porte rien qui appartienne à l'instance — titre et "
+        "version par défaut, chemins identiques sur tout déploiement — et la "
+        "sonde ne renvoie que l'identifiant que le template a envoyé. Ce qui "
+        "nommerait l'exploitant se lit sur les routes que le template refuse "
+        "de joindre"
+    )
+    with open(GRAPHITI_TEMPLATE, encoding="utf-8") as handle:
+        body = handle.read()
+    assert "Pas d'extracteur, et c'est délibéré." in body, (
+        "l'absence d'extracteur se justifie dans le template, sinon elle se "
+        "lit comme un oubli"
+    )
+
+
+def test_graphiti_and_the_other_openapi_readers_of_the_pack_stay_apart():
+    """
+    Le pack lit déjà /openapi.json sur d'autres produits. Parlant ancre le
+    titre que son constructeur passe (« Parlant API »), que Graphiti ne porte
+    pas ; et le schéma de Graphiti ne doit pas réveiller son template.
+    """
+    assert not parlant_fires(openapi=(200, GRAPHITI_OPENAPI_BODY)), (
+        "le template Parlant lit le schéma de Graphiti comme le sien")
+    assert not graphiti_fires(openapi=(200, PARLANT_OPENAPI_BODY)), (
+        "le template Graphiti lit le schéma de Parlant comme le sien")
+
+
+@pytest.mark.skipif(shutil.which("nuclei") is None, reason="nuclei absent")
+def test_graphiti_matcher_compiles_and_fires_against_a_live_server():
+    """
+    `graphiti_fires` rejoue le matcher en Python : seul un scan contre un vrai
+    serveur dit que le lexer de nuclei lit les motifs pareil — les accolades
+    des chemins paramétrés comprises —, et que le moteur n'émet que les deux
+    GET déclarés, sans en-tête d'authentification.
+    """
+    def scan(openapi=(200, GRAPHITI_OPENAPI_BODY),
+             probe=(404, GRAPHITI_PROBE_404_BODY)):
+        seen = []
+        replies = {GRAPHITI_OPENAPI_ROUTE: openapi, GRAPHITI_PROBE_ROUTE: probe}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                seen.append((self.command, self.path,
+                             self.headers.get("Cookie"),
+                             self.headers.get("Authorization")))
+                if self.command == "GET" and self.path in replies:
+                    self.reply(*replies[self.path])
+                else:
+                    self.reply(404, GRAPHITI_ROUTER_404_BODY)
+
+            # Toute autre méthode est consignée : le template n'en émet pas.
+            do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = do_GET
+            do_OPTIONS = do_GET
+
+            def reply(self, code, body):
+                data = body.encode("utf-8")
+                self.send_response(code)
+                ctype = ("application/json" if body.startswith("{")
+                         else "text/html; charset=utf-8")
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            r = subprocess.run(
+                ["nuclei", "-t", GRAPHITI_TEMPLATE,
+                 "-u", "http://127.0.0.1:%d" % server.server_port,
+                 "-duc", "-auth=false", "-jsonl", "-silent"],
+                capture_output=True, text=True, timeout=90,
+                stdin=subprocess.DEVNULL,
+            )
+        finally:
+            server.shutdown()
+        assert r.returncode == 0, r.stdout + r.stderr
+        lines = [json.loads(line) for line in r.stdout.splitlines()
+                 if line.strip()]
+        assert {item.get("template-id") for item in lines} <= {
+            "graphiti-server-exposed"}, r.stdout + r.stderr
+        return seen, [item.get("matcher-name") for item in lines]
+
+    seen, hits = scan()
+    assert sorted(seen) == sorted([
+        ("GET", GRAPHITI_OPENAPI_ROUTE, None, None),
+        ("GET", GRAPHITI_PROBE_ROUTE, None, None)]), (
+        f"deux GET, sans cookie ni en-tête d'autorisation — {seen}")
+    assert hits == ["graphiti-server"], hits
+
+    for openapi, probe, why in (
+        ((200, GRAPHITI_OPENAPI_30_BODY), (404, GRAPHITI_PROBE_404_BODY),
+         "OpenAPI 3.0.2"),
+        ((200, GRAPHITI_REINDENTED_OPENAPI_BODY),
+         (404, GRAPHITI_REINDENTED_PROBE_BODY), "les corps réindentés"),
+    ):
+        _, hits = scan(openapi=openapi, probe=probe)
+        assert hits == ["graphiti-server"], (why, hits)
+
+    for openapi, probe, why in (
+        ((200, OTHER_FASTAPI_OPENAPI_BODY), (404, GRAPHITI_PROBE_404_BODY),
+         "une autre application FastAPI"),
+        ((200, GRAPHITI_QUOTED_OPENAPI_BODY), (404, GRAPHITI_PROBE_404_BODY),
+         "le schéma recopié sous une clé"),
+        ((200, GRAPHITI_OPENAPI_BODY), (404, GRAPHITI_ROUTER_404_BODY),
+         "le 404 du routeur"),
+        ((200, GRAPHITI_OPENAPI_BODY), (401, GRAPHITI_UNAUTHORIZED_BODY),
+         "un plan de données authentifié"),
+        ((200, GRAPHITI_OPENAPI_BODY), (500, GRAPHITI_DRIVER_ERROR_BODY),
+         "une base injoignable"),
+    ):
+        _, hits = scan(openapi=openapi, probe=probe)
+        assert hits == [], (why, hits)
