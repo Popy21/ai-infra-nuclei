@@ -61461,3 +61461,600 @@ def test_graphiti_matcher_compiles_and_fires_against_a_live_server():
     ):
         _, hits = scan(openapi=openapi, probe=probe)
         assert hits == [], (why, hits)
+
+
+# --------------------------------------------------------------------------
+# MemOS se sert de deux façons, et une seule est visée. Le service hébergé
+# memos.memtensor.cn exige un « Authorization: Token <API_KEY> » ; le serveur
+# REST auto-hébergé n'exige rien — « app = FastAPI(title="MemOS Server REST
+# APIs", ...) », aucun Depends( de sécurité, aucune logique 401/403, et pour
+# seul middleware RequestContextMiddleware, qui lit des en-têtes d'identité
+# optionnels et non vérifiés.
+#
+# Le piège est que la route lue est un /health. {"status":"healthy"} est la
+# sonde de n'importe quelle application FastAPI, et le pack en interroge déjà
+# plusieurs : c'est la clé service du dictionnaire littéral du handler —
+# « return {"status": "healthy", "service": "memos", "version": app.version} »
+# — qui nomme le produit, jamais status seul ni le statut HTTP. Cette clé
+# sépare en outre cette application de son propre durcissement : le /health de
+# server_api_ext.py, l'overlay « Krolik » qui ajoute authentification par clé
+# et limitation de débit, rend status, version, auth_enabled et
+# rate_limit_enabled, et pas de service.
+
+MEMOS_TEMPLATE = os.path.join(TEMPLATES_DIR, "exposure",
+                              "memos-server-exposed.yaml")
+
+MEMOS_HEALTH_ROUTE = "/health"
+MEMOS_OPENAPI_ROUTE = "/openapi.json"
+
+# Verbatim, réplique : le corps de health_check(), 56 octets. Les trois clés
+# dans l'ordre du dictionnaire littéral de server_api.py, version valant
+# app.version.
+MEMOS_HEALTH_BODY = '{"status":"healthy","service":"memos","version":"1.0.1"}'
+
+# Verbatim, réplique : l'en-tête du document de GET /openapi.json jusqu'à
+# l'accolade de paths. L'ordre title, description, version est celui du modèle
+# Info de FastAPI, et non celui du dictionnaire que get_openapi() construit
+# (title, version, puis description) : le matcher ne lit donc pas info à une
+# position fixe, il y cherche le titre.
+MEMOS_OPENAPI_HEAD = (
+    '{"openapi":"3.1.0","info":{"title":"MemOS Server REST APIs",'
+    '"description":"A REST API for managing multiple users with MemOS '
+    'Server.","version":"1.0.1"},"paths":{')
+
+# Verbatim, réplique : les cinq routes du routeur APIRouter(prefix="/product",
+# tags=["Server API"]) que la réplique déclare, dans l'ordre de leurs
+# décorateurs, puis le /health posé en ligne sur l'application. Ce qui suit
+# chaque operationId dans le document réel (requestBody, responses, puis
+# components) n'est pas recopié : le matcher ne lit que les clés de paths. Le
+# routeur amont en porte trente-trois ; la réplique n'en déclare que ces cinq,
+# donc les octets du document composé ne sont pas ceux de l'amont.
+MEMOS_OPENAPI_PATHS = (
+    ("/product/search",
+     (("post", "Search memories", "search_memories_product_search_post"),)),
+    ("/product/add",
+     (("post", "Add memories", "add_memories_product_add_post"),)),
+    ("/product/scheduler/allstatus",
+     (("get", "Get detailed scheduler status",
+       "scheduler_allstatus_product_scheduler_allstatus_get"),)),
+    ("/product/scheduler/status",
+     (("get", "Get scheduler running status",
+       "scheduler_status_product_scheduler_status_get"),)),
+    ("/product/get_memory/{memory_id}",
+     (("get", "Get memory by id",
+       "get_memory_by_id_product_get_memory__memory_id__get"),)),
+    ("/health", (("get", "Health Check", "health_check_health_get"),)),
+)
+
+
+def memos_openapi(paths=MEMOS_OPENAPI_PATHS, head=MEMOS_OPENAPI_HEAD):
+    """Le document, composé depuis l'en-tête et les chemins relevés."""
+    items = []
+    for path, operations in paths:
+        items.append('"%s":{%s}' % (path, ",".join(
+            '"%s":{"summary":"%s","operationId":"%s"}' % operation
+            for operation in operations)))
+    return head + ",".join(items) + "}}"
+
+
+MEMOS_OPENAPI_BODY = memos_openapi()
+
+# Verbatim, réplique : le 404 que l'application rend sur un chemin qu'elle ne
+# monte pas — GET / comme GET /nope —, 22 octets.
+MEMOS_ROUTER_404_BODY = '{"detail":"Not Found"}'
+
+# Composé depuis src/memos/api/server_api_ext.py : l'overlay « Krolik », qui
+# ajoute l'authentification par clé d'API, la limitation de débit et le routeur
+# d'administration gardé par Depends(verify_api_key). Son /health rend quatre
+# clés, dont aucune n'est service, et son constructeur porte un titre qui
+# commence comme celui du serveur nu sans s'y arrêter. Les deux applications
+# incluent le même server_router, d'où les mêmes chemins /product ; les routes
+# du routeur /admin ne sont pas recopiées, le matcher ne les lisant pas.
+MEMOS_EXT_HEALTH_BODY = ('{"status":"healthy","version":"2.0.3-krolik",'
+                         '"auth_enabled":false,"rate_limit_enabled":true}')
+MEMOS_EXT_OPENAPI_BODY = memos_openapi(
+    head='{"openapi":"3.1.0","info":{"title":"MemOS Server REST APIs '
+         '(Krolik Extended)","description":"MemOS API with authentication, '
+         'rate limiting, and admin endpoints.","version":"2.0.3-krolik"},'
+         '"paths":{')
+
+# Composé : un FastAPI antérieur à 0.99 écrit OpenAPI 3.0.2.
+MEMOS_OPENAPI_30_BODY = MEMOS_OPENAPI_BODY.replace(
+    '"openapi":"3.1.0"', '"openapi":"3.0.2"', 1)
+
+# Les corps relevés réindentés par un intermédiaire.
+MEMOS_REINDENTED_HEALTH_BODY = json.dumps(
+    json.loads(MEMOS_HEALTH_BODY), indent=2)
+MEMOS_REINDENTED_OPENAPI_BODY = json.dumps(
+    json.loads(MEMOS_OPENAPI_BODY), indent=2)
+
+# Composé : les /health que le reste du monde rend. Le générique de toute
+# application FastAPI, celui qui dit ok, celui d'un service homonyme, et la
+# réponse recopiée sous une clé par une supervision ou citée dans une page.
+MEMOS_GENERIC_HEALTH_BODY = '{"status":"healthy"}'
+MEMOS_OK_HEALTH_BODY = '{"status":"ok"}'
+MEMOS_NEIGHBOUR_HEALTH_BODY = (
+    '{"status":"healthy","service":"memos-gateway","version":"1.0.1"}')
+MEMOS_QUOTED_HEALTH_BODY = '{"memos":%s,"checked_at":0}' % MEMOS_HEALTH_BODY
+MEMOS_QUOTED_IN_HTML_BODY = (
+    "<html><body><pre>%s</pre></body></html>" % MEMOS_HEALTH_BODY)
+
+# Composé : la même réponse dont un intermédiaire aurait trié les clés, et
+# celle d'un déploiement qui ajouterait une clé au dictionnaire du handler.
+# L'ancrage lit l'objet entier : ces deux-là sont des faux négatifs assumés.
+MEMOS_SORTED_HEALTH_BODY = json.dumps(
+    json.loads(MEMOS_HEALTH_BODY), sort_keys=True, separators=(",", ":"))
+MEMOS_EXTRA_KEY_HEALTH_BODY = (
+    '{"status":"healthy","service":"memos","version":"1.0.1",'
+    '"instance":"memos-api-docker"}')
+
+# Composé : le schéma recopié sous une clé, un schéma amputé du seul /health —
+# un nom que n'importe quelle application sert —, et celui d'une autre
+# application FastAPI qui sert un /health et rien du routeur /product.
+MEMOS_QUOTED_OPENAPI_BODY = '{"memos":%s,"checked_at":0}' % MEMOS_OPENAPI_BODY
+MEMOS_PARTIAL_OPENAPI_BODY = memos_openapi(paths=tuple(
+    item for item in MEMOS_OPENAPI_PATHS if item[0] == "/health"))
+OTHER_FASTAPI_HEALTH_OPENAPI_BODY = memos_openapi(
+    head='{"openapi":"3.1.0","info":{"title":"FastAPI","version":"0.1.0"},'
+         '"paths":{',
+    paths=(("/health", (("get", "Health", "health_health_get"),)),
+           ("/predict", (("post", "Predict", "predict_predict_post"),))))
+
+# Composé : ce qu'un intermédiaire authentifiant rend.
+MEMOS_UNAUTHORIZED_BODY = '{"detail":"Unauthorized"}'
+
+
+def memos_block():
+    doc = load(MEMOS_TEMPLATE)
+    blocks = [b for b in (doc.get("http") or [])
+              if "{{BaseURL}}%s" % MEMOS_HEALTH_ROUTE in (b.get("path") or [])]
+    assert blocks, (
+        "le template n'interroge pas /health — c'est pourtant la seule des "
+        "deux lectures dont le corps nomme le produit, le document de schéma "
+        "ne disant pas qu'un handler a répondu"
+    )
+    return blocks[0]
+
+
+def memos_fires(health=(200, MEMOS_HEALTH_BODY),
+                openapi=(200, MEMOS_OPENAPI_BODY)):
+    """
+    Range les réponses dans l'ordre des chemins déclarés par le template :
+    c'est cet ordre qui donne son numéro à chaque body_N sous req-condition.
+    """
+    scenario = {MEMOS_HEALTH_ROUTE: health, MEMOS_OPENAPI_ROUTE: openapi}
+    block = memos_block()
+    matchers = block.get("matchers") or []
+    assert matchers, "bloc sans matcher"
+    responses = []
+    for target in block.get("path") or []:
+        route = target.replace("{{BaseURL}}", "")
+        assert route in scenario, (
+            f"le template interroge un chemin non prévu : {route}")
+        responses.append(scenario[route])
+    verdicts = [dsl_matcher_hits(m, responses) for m in matchers
+                if m.get("type") == "dsl"]
+    assert verdicts, "aucun matcher dsl : les deux réponses ne sont pas liées"
+    if block.get("matchers-condition") == "or":
+        return any(verdicts)
+    return all(verdicts)
+
+
+def test_memos_fixtures_hold_what_the_replica_returned():
+    """
+    Les deux corps relevés doivent rendre ce que la réplique a servi, octet
+    pour octet — c'est ce qui autorise à composer avec eux les variantes
+    qu'elle n'a pas rendues, à commencer par celles de l'overlay.
+    """
+    assert len(MEMOS_HEALTH_BODY.encode("utf-8")) == 56, (
+        "le Content-Length relevé sur GET /health")
+    assert len(MEMOS_ROUTER_404_BODY.encode("utf-8")) == 22
+    health = json.loads(MEMOS_HEALTH_BODY)
+    assert list(health) == ["status", "service", "version"], (
+        "l'ordre du dictionnaire littéral de health_check()")
+    assert health["status"] == "healthy" and health["service"] == "memos"
+    assert health["version"] == "1.0.1", (
+        "app.version, telle que le constructeur la passe sur la lignée "
+        "relevée")
+
+    assert MEMOS_OPENAPI_BODY.startswith(MEMOS_OPENAPI_HEAD)
+    document = json.loads(MEMOS_OPENAPI_BODY)
+    assert document["openapi"] == "3.1.0"
+    assert list(document["info"]) == ["title", "description", "version"], (
+        "l'ordre du modèle Info de FastAPI, et non celui du dictionnaire de "
+        "get_openapi() — le matcher ne lit donc pas info à une position fixe"
+    )
+    assert document["info"]["title"] == "MemOS Server REST APIs"
+    assert document["info"]["version"] == "1.0.1"
+    assert list(document["paths"]) == [
+        "/product/search", "/product/add", "/product/scheduler/allstatus",
+        "/product/scheduler/status", "/product/get_memory/{memory_id}",
+        "/health"], list(document["paths"])
+    assert {path: sorted(item) for path, item in document["paths"].items()} == {
+        "/product/search": ["post"],
+        "/product/add": ["post"],
+        "/product/scheduler/allstatus": ["get"],
+        "/product/scheduler/status": ["get"],
+        "/product/get_memory/{memory_id}": ["get"],
+        "/health": ["get"],
+    }
+
+    overlay = json.loads(MEMOS_EXT_HEALTH_BODY)
+    assert "service" not in overlay, (
+        "c'est tout l'intérêt du contrôle : l'overlay authentifié ne porte pas "
+        "la clé que le matcher lit"
+    )
+    assert json.loads(MEMOS_EXT_OPENAPI_BODY)["info"]["title"] == (
+        "MemOS Server REST APIs (Krolik Extended)")
+
+
+def test_memos_reads_only_health_and_the_schema():
+    doc = load(MEMOS_TEMPLATE)
+    requested = set()
+    for block in (doc.get("http") or []):
+        assert block.get("method", "GET") == "GET", (
+            "les deux lectures sont des GET : le template ne doit rien "
+            "envoyer à une instance qu'il découvre — POST /product/add écrit "
+            "dans la mémoire long terme des agents"
+        )
+        assert not block.get("raw"), (
+            "aucune requête brute : il n'y a pas de corps à envoyer")
+        assert not block.get("headers"), (
+            "aucun en-tête : c'est l'accès anonyme qui est constaté, et "
+            "x-user-name ne garde rien"
+        )
+        for path in (block.get("path") or []):
+            requested.add(path.replace("{{BaseURL}}", ""))
+
+    assert requested == {MEMOS_HEALTH_ROUTE, MEMOS_OPENAPI_ROUTE}, (
+        f"deux lectures, et seulement elles — {sorted(requested)}")
+
+    for forbidden, why in (
+        ("/product/add", "POST /product/add écrit dans la mémoire long terme "
+                         "des agents"),
+        ("/product/search", "POST /product/search la lit et fait travailler "
+                            "le LLM et l'embedder aux frais de l'exploitant"),
+        ("/product/get_memory", "GET /product/get_memory/{memory_id} rend un "
+                                "souvenir"),
+        ("/product/scheduler", "les deux routes de planificateur rendent "
+                               "l'activité des tâches"),
+        ("/product/create_cube", "POST /product/create_cube crée un cube"),
+        ("/download", "le mount StaticFiles sert le répertoire que "
+                      "FILE_LOCAL_PATH désigne"),
+        ("/docs", "la page de documentation interactive n'ajoute rien au "
+                  "constat que /openapi.json porte"),
+    ):
+        for route in requested:
+            assert forbidden not in route, f"{route} : {why}"
+
+    assert memos_block().get("req-condition") is True, (
+        "sans req-condition, /health conclurait seul — or sa clé service nomme "
+        "le produit sans dire quelle surface il sert, et le document de schéma "
+        "sans dire qu'un handler a répondu"
+    )
+    meta = (doc.get("info") or {}).get("metadata") or {}
+    assert meta.get("vendor") == "memtensor"
+    assert meta.get("product") == "memos"
+    assert meta.get("max-request") == 2
+
+
+def test_memos_matcher_needs_the_service_key_and_the_product_schema():
+    block = memos_block()
+    matchers = block.get("matchers") or []
+    assert [m.get("type") for m in matchers] == ["dsl"], (
+        "un matcher de statut seul ne séparerait rien : les deux réponses "
+        "rendent 200 et c'est leur contenu qui est lu"
+    )
+    matcher = matchers[0]
+    assert matcher.get("condition") == "and", (
+        "toutes les expressions doivent passer : un /health générique, "
+        "l'enveloppe OpenAPI et chacun des cinq chemins pris seul se "
+        "rencontrent ailleurs"
+    )
+    expressions = matcher.get("dsl") or []
+    assert len(expressions) == 4
+    joined = " ".join(expressions)
+    for key in (r'\"service\"', r'\"memos\"', r'\"healthy\"',
+                "MemOS Server REST APIs",
+                r'\"/product/search\"', r'\"/product/add\"',
+                r'\"/product/scheduler/allstatus\"',
+                r'\"/product/scheduler/status\"',
+                r'\"/product/get_memory/{memory_id}\"'):
+        assert key in joined, f"le matcher perd {key}"
+    assert "Krolik" not in joined, (
+        "l'overlay authentifié n'est pas nommé dans le matcher : il en est "
+        "exclu par le guillemet qui ferme le titre, pas par une exception"
+    )
+    assert "1.0.1" not in joined, (
+        "version vaut app.version : l'exiger ferait manquer toute autre "
+        "version publiée, sans rien ajouter à la signature"
+    )
+
+    for health, openapi, why in (
+        ((200, MEMOS_HEALTH_BODY), (200, MEMOS_OPENAPI_BODY),
+         "l'instance relevée"),
+        ((200, MEMOS_HEALTH_BODY), (200, MEMOS_OPENAPI_30_BODY),
+         "un FastAPI qui écrit OpenAPI 3.0.2"),
+        ((200, MEMOS_REINDENTED_HEALTH_BODY),
+         (200, MEMOS_REINDENTED_OPENAPI_BODY),
+         "les deux corps réindentés par un intermédiaire"),
+        ((200, MEMOS_HEALTH_BODY + "\n"), (200, MEMOS_OPENAPI_BODY + "\n"),
+         "un saut de ligne final"),
+        ((200, MEMOS_HEALTH_BODY.replace('"1.0.1"', '"1.1.0"')),
+         (200, MEMOS_OPENAPI_BODY),
+         "une autre version de l'application"),
+    ):
+        assert memos_fires(health=health, openapi=openapi), (
+            f"le template ne reconnaît pas {why}")
+
+    for health, openapi, why in (
+        ((200, MEMOS_HEALTH_BODY), (200, MEMOS_PARTIAL_OPENAPI_BODY),
+         "un schéma réduit à /health, un nom que n'importe quelle application "
+         "sert"),
+        ((200, MEMOS_HEALTH_BODY), (200, OTHER_FASTAPI_HEALTH_OPENAPI_BODY),
+         "le schéma d'une autre application FastAPI"),
+        ((200, MEMOS_HEALTH_BODY), (200, MEMOS_QUOTED_OPENAPI_BODY),
+         "le schéma recopié sous une clé par une supervision"),
+        ((200, MEMOS_HEALTH_BODY), (200, ""), "un schéma vide"),
+        ((200, MEMOS_HEALTH_BODY), (404, MEMOS_ROUTER_404_BODY),
+         "un déploiement dont /openapi.json est coupé — faux négatif assumé, "
+         "pas une raison de conclure sur le seul /health"),
+        ((200, MEMOS_QUOTED_HEALTH_BODY), (200, MEMOS_OPENAPI_BODY),
+         "la réponse de /health recopiée sous une clé"),
+        ((200, MEMOS_QUOTED_IN_HTML_BODY), (200, MEMOS_OPENAPI_BODY),
+         "une page qui cite la réponse de /health"),
+        ((200, MEMOS_NEIGHBOUR_HEALTH_BODY), (200, MEMOS_OPENAPI_BODY),
+         "un service dont le nom commence par memos sans s'y arrêter"),
+        ((200, MEMOS_SORTED_HEALTH_BODY), (200, MEMOS_OPENAPI_BODY),
+         "la même réponse aux clés triées par un intermédiaire — faux négatif "
+         "assumé de l'ancrage"),
+        ((200, MEMOS_EXTRA_KEY_HEALTH_BODY), (200, MEMOS_OPENAPI_BODY),
+         "un déploiement qui ajoute une clé au dictionnaire du handler — "
+         "faux négatif assumé"),
+        ((401, MEMOS_UNAUTHORIZED_BODY), (401, MEMOS_UNAUTHORIZED_BODY),
+         "une instance entièrement fermée, qui n'est pas une exposition"),
+        ((200, MEMOS_HEALTH_BODY), (401, MEMOS_UNAUTHORIZED_BODY),
+         "une instance dont le schéma est gardé par un intermédiaire"),
+    ):
+        assert not memos_fires(health=health, openapi=openapi), (
+            f"le template conclut sur {why}")
+
+
+def test_memos_does_not_fire_on_a_generic_health_nor_on_the_hardened_overlay():
+    """
+    Les deux pièges que la forme du matcher doit payer.
+
+    Le premier est le /health générique : {"status":"healthy"} est la sonde de
+    n'importe quelle application FastAPI, et le pack en interroge déjà
+    plusieurs. Lire status seul, ou le statut HTTP, ferait déclencher le
+    template sur tout ce qui vit.
+    Le second est l'overlay du dépôt lui-même. server_api_ext.py ajoute
+    l'authentification par clé d'API, la limitation de débit et le routeur
+    d'administration gardé par Depends(verify_api_key) : signaler une
+    exposition sur une instance qui l'a déployé serait un faux positif, et son
+    /health comme son titre s'en distinguent — quatre clés dont aucune n'est
+    service, et « (Krolik Extended) » après le titre du serveur nu.
+    """
+    for body, why in (
+        (MEMOS_GENERIC_HEALTH_BODY, "le /health de toute application FastAPI"),
+        (MEMOS_OK_HEALTH_BODY, "un /health qui dit ok"),
+        ('{"status":"healthy","service":"other","version":"1.0.1"}',
+         "un autre service qui rend les mêmes trois clés"),
+        ('{"status":"degraded","service":"memos","version":"1.0.1"}',
+         "le même produit qui ne se dit pas en bonne santé"),
+        (MEMOS_EXT_HEALTH_BODY, "le /health de l'overlay authentifié"),
+    ):
+        assert not memos_fires(health=(200, body)), (
+            f"le template conclut sur {why}")
+
+    assert not memos_fires(openapi=(200, MEMOS_EXT_OPENAPI_BODY)), (
+        "le titre de l'overlay commence comme celui du serveur nu : c'est le "
+        "guillemet fermant qui doit le refuser"
+    )
+    assert not memos_fires(health=(200, MEMOS_EXT_HEALTH_BODY),
+                           openapi=(200, MEMOS_EXT_OPENAPI_BODY)), (
+        "une instance qui a déployé l'overlay n'est pas une exposition")
+
+
+def test_memos_states_what_the_product_itself_documents():
+    info = load(MEMOS_TEMPLATE)["info"]
+    description = re.sub(r"\s+", " ", info["description"])
+    for quote in (
+            'app = FastAPI(title="MemOS Server REST APIs", description="A '
+            'REST API for managing multiple users with MemOS Server.", '
+            'version="1.0.1", lifespan=lifespan)',
+            'return {"status": "healthy", "service": "memos", "version": '
+            "app.version}",
+            'app.add_middleware(RequestContextMiddleware, source="server_api")',
+            'app.mount("/download", StaticFiles(directory=os.getenv('
+            '"FILE_LOCAL_PATH")), name="static_mapping")',
+            'APIRouter(prefix="/product", tags=["Server API"])',
+            "class BaseResponse(BaseModel, Generic[T])",
+            'base = "https://memos.memtensor.cn/api/openmem/v1"',
+            'headers = {"Authorization": f"Token {API_KEY}", "Content-Type": '
+            '"application/json"}',
+            'base = "http://localhost:8000/product"',
+            'FastAPI(title="MemOS Server REST APIs (Krolik Extended)"',
+            'dependencies=[Depends(require_scope("admin"))]',
+            "EXPOSE 8000",
+            '- "8000:8000"',
+            "uvicorn memos.api.server_api:app --host 0.0.0.0 --port 8000 "
+            "--workers 1"):
+        assert quote in description, (
+            f"ce qui fonde le constat est relevé à la source — {quote}")
+    for marker in ('{"status":"healthy","service":"memos","version":"1.0.1"}',
+                   "56 octets", '{"detail":"Not Found"}',
+                   "x-user-name", "default=8001"):
+        assert marker in description, (
+            f"ce qui décide de la forme du matcher — {marker}")
+    assert "Relevé sur une réplique" in description, (
+        "le template dit où s'arrête ce qui a été observé")
+    assert "Limites." in description, (
+        "les faux négatifs assumés — /openapi.json coupé, titre changé — et "
+        "ce qui n'a pas été lu sont dits"
+    )
+
+    impact = re.sub(r"\s+", " ", info["impact"])
+    for marker in ("POST /product/search", "POST /product/add",
+                   'user_id: str = Field(..., description="User ID")',
+                   "return [search_req.user_id]",
+                   "x-user-name", "/download"):
+        assert marker in impact, f"l'impact relevé dans le code — {marker}"
+
+    remediation = re.sub(r"\s+", " ", info["remediation"])
+    assert "Il n'y a pas de réglage d'authentification à poser" in remediation, (
+        "server_api.py n'en a aucun : proposer d'en activer un enverrait "
+        "l'exploitant chercher un réglage qui n'existe pas"
+    )
+    for marker in ('127.0.0.1:8000:8000', "reverse proxy", "server_api_ext.py",
+                   "FILE_LOCAL_PATH"):
+        assert marker in remediation, f"la remédiation perd {marker}"
+    assert info["severity"] == "high"
+
+
+def test_memos_extracts_the_application_version_and_nothing_of_the_operator():
+    extractors = [e for block in (load(MEMOS_TEMPLATE).get("http") or [])
+                  for e in (block.get("extractors") or [])]
+    assert len(extractors) == 1, (
+        "une seule donnée d'instance est portée par les deux lectures : la "
+        "version de l'application. Ce qui nommerait l'exploitant — ses "
+        "utilisateurs, ses cubes, ses souvenirs — ne se lit que sur les "
+        "routes que le template refuse de joindre"
+    )
+    extractor = extractors[0]
+    assert extractor.get("type") == "json"
+    assert extractor.get("json") == [".version | strings"], (
+        "le filtre strings écarte le document de schéma, dont l'objet racine "
+        "n'a pas de clé version — elle est sous info"
+    )
+    assert (memos_block().get("path") or [])[-1] == (
+        "{{BaseURL}}%s" % MEMOS_HEALTH_ROUTE), (
+        "un extracteur ne travaille que sur la réponse qui a déclenché le "
+        "matcher, c'est-à-dire la dernière du bloc sous req-condition : lire "
+        "/health en premier rendrait l'extraction vide"
+    )
+    document = json.loads(MEMOS_OPENAPI_BODY)
+    assert "version" not in document, (
+        "si la racine du schéma portait une version, l'extracteur rendrait "
+        "celle du schéma à côté de celle de l'application"
+    )
+    assert json.loads(MEMOS_HEALTH_BODY)["version"] == "1.0.1"
+
+
+def test_memos_and_the_other_openapi_readers_of_the_pack_stay_apart():
+    """
+    Le pack lit déjà /openapi.json sur d'autres produits, et Graphiti lit lui
+    aussi le schéma d'un serveur de mémoire d'agents. Chacun doit refuser le
+    schéma de l'autre.
+    """
+    assert not graphiti_fires(openapi=(200, MEMOS_OPENAPI_BODY)), (
+        "le template Graphiti lit le schéma de MemOS comme le sien")
+    assert not parlant_fires(openapi=(200, MEMOS_OPENAPI_BODY)), (
+        "le template Parlant lit le schéma de MemOS comme le sien")
+    for body, why in ((GRAPHITI_OPENAPI_BODY, "Graphiti"),
+                      (PARLANT_OPENAPI_BODY, "Parlant")):
+        assert not memos_fires(openapi=(200, body)), (
+            f"le template MemOS lit le schéma de {why} comme le sien")
+
+
+@pytest.mark.skipif(shutil.which("nuclei") is None, reason="nuclei absent")
+def test_memos_matcher_compiles_and_fires_against_a_live_server():
+    """
+    `memos_fires` rejoue le matcher en Python : seul un scan contre un vrai
+    serveur dit que le lexer de nuclei lit les motifs pareil — les accolades de
+    {memory_id} comprises —, que le moteur n'émet que les deux GET déclarés
+    sans en-tête d'authentification, et que l'extracteur ne rend que la version
+    de l'application.
+    """
+    def scan(health=(200, MEMOS_HEALTH_BODY),
+             openapi=(200, MEMOS_OPENAPI_BODY)):
+        seen = []
+        replies = {MEMOS_HEALTH_ROUTE: health, MEMOS_OPENAPI_ROUTE: openapi}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                seen.append((self.command, self.path,
+                             self.headers.get("Cookie"),
+                             self.headers.get("Authorization")))
+                if self.command == "GET" and self.path in replies:
+                    self.reply(*replies[self.path])
+                else:
+                    self.reply(404, MEMOS_ROUTER_404_BODY)
+
+            # Toute autre méthode est consignée : le template n'en émet pas.
+            do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = do_GET
+            do_OPTIONS = do_GET
+
+            def reply(self, code, body):
+                data = body.encode("utf-8")
+                self.send_response(code)
+                ctype = ("application/json" if body.startswith("{")
+                         else "text/html; charset=utf-8")
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            r = subprocess.run(
+                ["nuclei", "-t", MEMOS_TEMPLATE,
+                 "-u", "http://127.0.0.1:%d" % server.server_port,
+                 "-duc", "-auth=false", "-jsonl", "-silent"],
+                capture_output=True, text=True, timeout=90,
+                stdin=subprocess.DEVNULL,
+            )
+        finally:
+            server.shutdown()
+        assert r.returncode == 0, r.stdout + r.stderr
+        lines = [json.loads(line) for line in r.stdout.splitlines()
+                 if line.strip()]
+        assert {item.get("template-id") for item in lines} <= {
+            "memos-server-exposed"}, r.stdout + r.stderr
+        return seen, lines
+
+    seen, lines = scan()
+    assert sorted(seen) == sorted([
+        ("GET", MEMOS_HEALTH_ROUTE, None, None),
+        ("GET", MEMOS_OPENAPI_ROUTE, None, None)]), (
+        f"deux GET, sans cookie ni en-tête d'autorisation — {seen}")
+    assert [item.get("matcher-name") for item in lines] == ["memos-server"], (
+        r"le matcher ne déclenche pas sur les corps relevés")
+    assert [item.get("extracted-results") for item in lines] == [["1.0.1"]], (
+        "l'extracteur doit rendre la version de l'application, et elle seule "
+        "— le document de schéma n'a pas de clé version à sa racine"
+    )
+
+    for health, openapi, why in (
+        ((200, MEMOS_HEALTH_BODY), (200, MEMOS_OPENAPI_30_BODY),
+         "OpenAPI 3.0.2"),
+        ((200, MEMOS_REINDENTED_HEALTH_BODY),
+         (200, MEMOS_REINDENTED_OPENAPI_BODY), "les corps réindentés"),
+    ):
+        _, lines = scan(health=health, openapi=openapi)
+        assert [item.get("matcher-name") for item in lines] == [
+            "memos-server"], (why, lines)
+
+    for health, openapi, why in (
+        ((200, MEMOS_GENERIC_HEALTH_BODY), (200, MEMOS_OPENAPI_BODY),
+         "le /health de toute application FastAPI"),
+        ((200, MEMOS_EXT_HEALTH_BODY), (200, MEMOS_EXT_OPENAPI_BODY),
+         "l'overlay authentifié"),
+        ((200, MEMOS_HEALTH_BODY), (200, OTHER_FASTAPI_HEALTH_OPENAPI_BODY),
+         "une autre application FastAPI"),
+        ((200, MEMOS_HEALTH_BODY), (200, MEMOS_QUOTED_OPENAPI_BODY),
+         "le schéma recopié sous une clé"),
+        ((200, MEMOS_HEALTH_BODY), (404, MEMOS_ROUTER_404_BODY),
+         "un schéma coupé"),
+        ((401, MEMOS_UNAUTHORIZED_BODY), (401, MEMOS_UNAUTHORIZED_BODY),
+         "une instance fermée"),
+    ):
+        _, lines = scan(health=health, openapi=openapi)
+        assert lines == [], (why, lines)

@@ -1,0 +1,262 @@
+id: memos-server-exposed
+
+info:
+  name: MemOS - Unauthenticated Self-Hosted Memory Server Exposed
+  author: popy21
+  severity: high
+  description: |
+    MemOS (MemTensor/MemOS, « Self-evolving memory OS for LLM & AI Agents:
+    ultra-persistent memory, hybrid-retrieval, and cross-task skill reuse »,
+    12 569 étoiles, dépôt non archivé, dernier envoi le 2026-12-03) est la
+    mémoire long terme posée sous des agents. Il se sert de deux façons, et
+    seule la seconde est visée ici. Le service hébergé exige un jeton, ce que
+    le README écrit lui-même : « API_KEY = "mpg-..." # keep this
+    server-side », « base = "https://memos.memtensor.cn/api/openmem/v1" »,
+    « headers = {"Authorization": f"Token {API_KEY}", "Content-Type":
+    "application/json"} ». Le serveur REST auto-hébergé, lui, est appelé sans
+    aucun identifiant dans le même README : « headers = {"Content-Type":
+    "application/json"} » puis « base = "http://localhost:8000/product" ».
+    L'absence d'authentification est le défaut du produit, et elle se lit dans
+    le constructeur de l'application. src/memos/api/server_api.py : « app =
+    FastAPI(title="MemOS Server REST APIs", description="A REST API for
+    managing multiple users with MemOS Server.", version="1.0.1",
+    lifespan=lifespan) », puis « app.mount("/download",
+    StaticFiles(directory=os.getenv("FILE_LOCAL_PATH")),
+    name="static_mapping") », « app.add_middleware(RequestContextMiddleware,
+    source="server_api") » et « app.include_router(server_router_module.router)
+    ». Ni server_api.py, ni src/memos/api/routers/server_router.py, ni
+    src/memos/api/middleware/request_context.py ne portent de « Depends( », de
+    schéma de sécurité, de vérification de clé ou de jeton, ni de logique
+    401/403. Le seul middleware monté n'injecte qu'un identifiant de trace et
+    lit les en-têtes optionnels et non vérifiés x-env, x-user-type et
+    x-user-name (« env = request.headers.get("x-env") », etc.) : l'identité
+    d'appelant est déclarative.
+    La route lue est celle que le serveur réserve aux sondes d'infrastructure.
+    « @app.get("/health") », « def health_check(): », « return {"status":
+    "healthy", "service": "memos", "version": app.version} ». C'est le couple
+    "service":"memos" + "status":"healthy" qui est matché, jamais status seul
+    ni le statut HTTP : /health rend 200 et {"status":"healthy"} sur
+    d'innombrables applications FastAPI, et le pack en interroge déjà
+    plusieurs.
+    Ce couple sépare en outre ce serveur de son propre durcissement. Le dépôt
+    porte une seconde application, src/memos/api/server_api_ext.py, décrite
+    comme « Extended Server API for Krolik deployment » et qui ajoute « API Key
+    Authentication (PostgreSQL-backed) », « Redis Rate Limiting », « Admin API
+    for key management » et « Security Headers » : son constructeur est
+    « FastAPI(title="MemOS Server REST APIs (Krolik Extended)", ...,
+    version="2.0.3-krolik", lifespan=lifespan) », elle monte
+    RateLimitMiddleware et le routeur d'administration, et son propre /health
+    rend « {"status": "healthy", "version": "2.0.3-krolik", "auth_enabled":
+    ..., "rate_limit_enabled": ...} » — sans clé service. Le routeur
+    d'administration, src/memos/api/routers/admin_router.py, est bien gardé
+    (« dependencies=[Depends(require_scope("admin"))] », « auth: dict =
+    Depends(verify_api_key) »), mais server_api.py ne le monte pas : seul
+    server_api_ext.py l'inclut. Lire la clé service, c'est donc lire la lignée
+    sans authentification et pas celle qui en a une.
+    La confirmation du produit vient de GET /openapi.json, que le constructeur
+    ne désactive pas (ni docs_url ni openapi_url ne lui sont passés) : son
+    « "title":"MemOS Server REST APIs" » nomme l'application, et les chemins
+    du routeur « APIRouter(prefix="/product", tags=["Server API"]) » nomment la
+    surface — GET /product/scheduler/allstatus, GET /product/scheduler/status,
+    GET /product/get_memory/{memory_id}, POST /product/search et POST
+    /product/add, dont les réponses sont enveloppées par « class
+    BaseResponse(BaseModel, Generic[T]) » (« code: int = Field(200, ...) »,
+    « message: str », « data: T | None », src/memos/api/product_models.py).
+    Aucun de ces cinq chemins n'est joint : ils sont lus dans le document de
+    schéma.
+    Relevé sur une réplique : server_api.py, middleware/request_context.py et
+    context/context.py amont intacts (dépôt MemTensor/MemOS, main du
+    2026-12-03), FastAPI 0.133.1, uvicorn 0.41.0, Python 3.14.6, écoute sur
+    127.0.0.1, FILE_LOCAL_PATH posée sur un répertoire vide pour le mount
+    /download. Les bouchons sont memos.log (le vrai tire requests et un
+    dictConfig), memos.api.exceptions, memos.api.lifecycle,
+    memos.plugins.manager, et le routeur, remplacé par le même
+    « APIRouter(prefix="/product", tags=["Server API"]) » portant les cinq
+    routes citées avec leurs décorateurs et leurs modèles de réponse amont :
+    handlers.init_server() monte LLM, embedder, planificateur et bases de
+    données, hors du graphe des routes. Sans aucun en-tête, GET /health rend
+    200, application/json, 56 octets,
+    {"status":"healthy","service":"memos","version":"1.0.1"}. GET
+    /openapi.json rend 200, application/json, et son document s'ouvre sur
+    {"openapi":"3.1.0","info":{"title":"MemOS Server REST APIs","description":"A
+    REST API for managing multiple users with MemOS Server.","version":"1.0.1"},"paths":{
+    — l'ordre title, description, version est celui du modèle Info de FastAPI,
+    pas celui du dictionnaire que get_openapi() construit, et c'est pourquoi le
+    matcher s'arrête au titre. Les 8716 octets du document de la réplique ne
+    sont pas ceux de l'amont : elle ne déclare que cinq des trente-trois routes
+    du routeur. Sur un chemin que l'application ne monte pas, GET / comme GET
+    /nope rendent 404, application/json, 22 octets, {"detail":"Not Found"}.
+    Hôte et port. docker/Dockerfile porte « EXPOSE 8000 » et « CMD ["uvicorn",
+    "memos.api.server_api:app", "--host", "0.0.0.0", "--port", "8000",
+    "--reload"] », et docker/docker-compose.yml publie « - "8000:8000" » —
+    toutes les interfaces de l'hôte, et non la boucle locale. Le bloc
+    __main__ de server_api.py prend --port à default=8001 et appelle
+    « uvicorn.run(..., host="0.0.0.0", ...) », et le README donne « uvicorn
+    memos.api.server_api:app --host 0.0.0.0 --port 8000 --workers 1 » : les
+    deux chemins d'exécution écoutent sur toutes les interfaces.
+    Limites. Le constat porte sur /health et sur le document de schéma : il
+    établit qu'un handler de cette application répond sans identifiant, pas que
+    /product/* reste joignable derrière un intermédiaire qui ne filtrerait que
+    ce préfixe. Une instance dont /openapi.json est coupé, ou dont le titre a
+    été changé par un déploiement, ne donne pas de constat — faux négatifs
+    assumés. src/memos/api/handlers/, lifecycle.py et les autres fichiers de
+    middleware/ n'ont pas été lus : rien n'est affirmé ici de l'ensemble de la
+    surface. Le contenu réellement servi sous /download n'a pas été relevé.
+  impact: |
+    Le constat est qu'un serveur dont le code ne porte aucune authentification
+    répond à un appelant anonyme, et ce serveur est la mémoire long terme
+    d'agents.
+    Sur la même surface sans identité, POST /product/search lit cette mémoire
+    et POST /product/add y écrit. L'utilisateur visé est désigné par l'appelant
+    dans le corps de la requête : APISearchRequest porte « user_id: str =
+    Field(..., description="User ID") », requis, et _resolve_cube_ids s'y
+    rabat quand aucun cube n'est nommé (« return [search_req.user_id] »,
+    src/memos/api/handlers/search_handler.py). Les en-têtes x-user-name,
+    x-user-type et x-env ne gardent rien et ne sont pas vérifiés : ils ne
+    peuplent que le contexte de trace. GET /product/get_memory/{memory_id}
+    rend un souvenir par son identifiant, et les deux routes de planificateur
+    — GET /product/scheduler/allstatus et GET /product/scheduler/status —
+    rendent l'activité des tâches. S'ajoute le coût : search et add font
+    travailler le LLM et l'embedder configurés aux frais de l'exploitant.
+    Aucune de ces routes n'est appelée par ce template, et les deux POST
+    encore moins que les autres.
+    Le serveur monte en outre « app.mount("/download",
+    StaticFiles(directory=os.getenv("FILE_LOCAL_PATH")),
+    name="static_mapping") » sans aucun contrôle : ce que FILE_LOCAL_PATH
+    désigne est servi au même anonyme. Ce que ce répertoire contient sur une
+    instance réelle n'a pas été relevé.
+  remediation: |
+    Il n'y a pas de réglage d'authentification à poser sur cette application :
+    server_api.py n'en a aucun, et le dépôt place la sienne dans une seconde
+    application — server_api_ext.py, « Extended Server API for Krolik
+    deployment », qui ajoute l'authentification par clé d'API, la limitation de
+    débit et le routeur d'administration gardé par
+    « Depends(verify_api_key) ». La fermeture passe donc par ce qui entoure le
+    service, ou par le passage d'une entrée à l'autre.
+    Dans l'immédiat, ne pas publier le port 8000 sur une interface non
+    maîtrisée : le mappage « - "8000:8000" » de docker/docker-compose.yml le
+    publie sur toutes les interfaces de l'hôte, le ramener à
+    « 127.0.0.1:8000:8000 », ou lancer uvicorn sur --host 127.0.0.1 plutôt que
+    sur le --host 0.0.0.0 du Dockerfile et du README. Quand le service doit
+    rester atteignable de l'extérieur, le placer derrière un reverse proxy qui
+    authentifie toutes ses routes — pas seulement les POST : /product/get_memory
+    et les deux routes de planificateur lisent, et le mount /download sert des
+    fichiers. Vérifier aussi que FILE_LOCAL_PATH ne désigne pas un répertoire
+    qui contient autre chose que ce qui doit être téléchargeable.
+    Après une exposition, considérer la mémoire comme lue et comme modifiable
+    par un tiers : relire les souvenirs des utilisateurs concernés pour y
+    repérer ce que l'exploitant n'a pas écrit — un souvenir injecté est relu
+    par les agents comme de la mémoire légitime —, changer les clés de
+    fournisseur de LLM et d'embedder du fichier .env, et relire la
+    consommation facturée. Vérifier enfin depuis l'extérieur que GET /health et
+    GET /openapi.json ne répondent plus.
+  reference:
+    - https://github.com/MemTensor/MemOS
+    - https://github.com/MemTensor/MemOS/blob/main/README.md
+    - https://github.com/MemTensor/MemOS/blob/main/src/memos/api/server_api.py
+    - https://github.com/MemTensor/MemOS/blob/main/src/memos/api/server_api_ext.py
+    - https://github.com/MemTensor/MemOS/blob/main/src/memos/api/routers/server_router.py
+    - https://github.com/MemTensor/MemOS/blob/main/src/memos/api/routers/admin_router.py
+    - https://github.com/MemTensor/MemOS/blob/main/src/memos/api/middleware/request_context.py
+    - https://github.com/MemTensor/MemOS/blob/main/src/memos/api/product_models.py
+    - https://github.com/MemTensor/MemOS/blob/main/src/memos/api/handlers/search_handler.py
+    - https://github.com/MemTensor/MemOS/blob/main/docker/Dockerfile
+    - https://github.com/MemTensor/MemOS/blob/main/docker/docker-compose.yml
+  metadata:
+    max-request: 2
+    vendor: memtensor
+    product: memos
+  tags: ai,llm,agent,memory,memos,memtensor,exposure,unauth
+
+http:
+  # Deux lectures, toutes deux en GET, sans corps ni en-tête.
+  #
+  # GET /openapi.json nomme l'application : le constructeur ne désactive pas
+  # openapi_url, donc le document est servi, et son titre — "MemOS Server REST
+  # APIs", sans le « (Krolik Extended) » de l'overlay authentifié — va avec les
+  # cinq chemins du routeur /product, lus dans le document et non joints.
+  #
+  # GET /health porte le constat, et il vient en second : le corps est le
+  # dictionnaire littéral du handler de server_api.py, donc un handler de cette
+  # application a tourné pour un appelant sans identité. Sa clé service nomme
+  # le produit là où status ne nomme personne — {"status":"healthy"} est la
+  # sonde de n'importe quelle application FastAPI, et le pack en interroge déjà
+  # plusieurs. Le couple service + status sépare aussi cette application de son
+  # propre durcissement : le /health de server_api_ext.py, l'overlay qui ajoute
+  # authentification par clé et limitation de débit, rend status, version,
+  # auth_enabled et rate_limit_enabled, sans clé service. C'est cette réponse
+  # qui porte la seule donnée d'instance des deux lectures, et l'extracteur la
+  # lit sur elle.
+  #
+  # En lecture seule, et strictement. Le même serveur sert POST /product/add,
+  # qui écrit dans la mémoire long terme des agents, et POST /product/search,
+  # qui la lit et fait travailler le LLM et l'embedder aux frais de
+  # l'exploitant. GET /product/get_memory/{memory_id} rend un souvenir et les
+  # deux routes de planificateur l'activité des tâches : aucune n'est appelée.
+  - method: GET
+    path:
+      - "{{BaseURL}}/openapi.json"
+      - "{{BaseURL}}/health"
+
+    # req-condition accumule body_N et status_code_N pour que la preuve porte
+    # sur les deux réponses à la fois : /openapi.json dit de quelle application
+    # il s'agit, /health dit qu'un de ses handlers répond à l'anonyme, et
+    # aucune des deux ne conclut seule.
+    req-condition: true
+
+    matchers:
+      - type: dsl
+        name: memos-server
+        condition: and
+        dsl:
+          # L'enveloppe du document OpenAPI, ancrée au début du corps détouré :
+          # get_openapi() pose "openapi" puis "info" dans cet ordre. Le numéro
+          # de version du schéma n'est pas contraint au-delà du triplet — il
+          # vaut 3.1.0 sur la lignée relevée et 3.0.2 sur les FastAPI
+          # antérieurs à 0.99. L'ancrage écarte une page qui citerait le
+          # schéma, ou une supervision qui le recopierait sous une clé.
+          - 'status_code_1 == 200 && regex("^\\{\\s*\"openapi\"\\s*:\\s*\"3\\.[0-9]+\\.[0-9]+\"\\s*,\\s*\"info\"\\s*:\\s*\\{", trim_space(body_1))'
+
+          # Le titre que le constructeur passe, guillemet fermant compris :
+          # c'est lui qui refuse l'overlay « MemOS Server REST APIs (Krolik
+          # Extended) », dont le titre commence pareil mais ne s'arrête pas
+          # là. Il n'est pas lu à une position fixe : l'ordre des clés de info
+          # suit le modèle Info de FastAPI (title, description, version sur la
+          # lignée relevée) et non le dictionnaire de get_openapi().
+          - 'regex("\"title\"\\s*:\\s*\"MemOS Server REST APIs\"", body_1)'
+
+          # Et les chemins du routeur APIRouter(prefix="/product",
+          # tags=["Server API"]), exigés ensemble et guillemets compris, donc
+          # comme clés de l'objet paths et non comme mots croisés ailleurs.
+          # Les deux routes de planificateur portent leur nom tel que le
+          # décorateur l'écrit, et get_memory le nom exact de son paramètre tel
+          # que FastAPI le réécrit depuis la signature du handler —
+          # {memory_id}. Aucun n'est discriminant seul ; leur conjonction
+          # l'est.
+          - 'contains(body_1, "\"/product/search\"") && contains(body_1, "\"/product/add\"") && contains(body_1, "\"/product/scheduler/allstatus\"") && contains(body_1, "\"/product/scheduler/status\"") && contains(body_1, "\"/product/get_memory/{memory_id}\"")'
+
+          # Le corps de health_check(), ancré aux deux bouts du corps détouré :
+          # c'est l'objet entier, à trois clés, dans l'ordre du dictionnaire
+          # littéral du code. "service":"memos" est ce qui nomme le produit ;
+          # status est lu avec lui et jamais seul ; version n'est pas
+          # contrainte au-delà d'une chaîne, puisque le handler y met
+          # app.version, "1.0.1" sur la lignée relevée mais propre à chaque
+          # version publiée. L'ancrage écarte un document de supervision qui
+          # recopierait la réponse sous une clé à lui, et le /health de
+          # l'overlay Krolik, qui porte quatre clés dont aucune n'est service.
+          # Les \s* absorbent l'intermédiaire qui réindente ce que FastAPI
+          # sérialise compact.
+          - 'status_code_2 == 200 && regex("^\\{\\s*\"status\"\\s*:\\s*\"healthy\"\\s*,\\s*\"service\"\\s*:\\s*\"memos\"\\s*,\\s*\"version\"\\s*:\\s*\"[^\"]*\"\\s*\\}$", trim_space(body_2))'
+
+    extractors:
+      # La version de l'application, telle que health_check() la rend depuis
+      # app.version : elle date la lignée qui répond, et c'est la seule donnée
+      # d'instance que les deux lectures portent. Elle se lit sur la réponse de
+      # /health, celle qui conclut le bloc — un extracteur ne travaille que sur
+      # la réponse qui a déclenché le matcher. Le filtre strings écarte le
+      # document de schéma, dont l'objet racine n'a pas de clé version : elle
+      # est sous info.
+      - type: json
+        name: version
+        json:
+          - '.version | strings'

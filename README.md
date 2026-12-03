@@ -29,7 +29,7 @@ est ouvert.
 amont.
 
 <!-- couverture -->
-172 templates, 169 produits.
+173 templates, 170 produits.
 
 | Produit | Template | Sévérité |
 | --- | --- | --- |
@@ -130,6 +130,7 @@ amont.
 | marqo | [`marqo-unauthenticated`](templates/exposure/marqo-unauthenticated.yaml) | high |
 | mastra | [`mastra-agents-exposed`](templates/exposure/mastra-agents-exposed.yaml) | high |
 | mcpo | [`mcpo-proxy-exposed`](templates/exposure/mcpo-proxy-exposed.yaml) | high |
+| memos | [`memos-server-exposed`](templates/exposure/memos-server-exposed.yaml) | high |
 | metaflow-service | [`metaflow-metadata-service-exposed`](templates/exposure/metaflow-metadata-service-exposed.yaml) | high |
 | milvus | [`milvus-exposed`](templates/exposure/milvus-exposed.yaml) | high |
 | mineru | [`mineru-api-exposed`](templates/exposure/mineru-api-exposed.yaml) | medium |
