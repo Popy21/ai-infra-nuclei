@@ -29,7 +29,7 @@ est ouvert.
 amont.
 
 <!-- couverture -->
-173 templates, 170 produits.
+174 templates, 171 produits.
 
 | Produit | Template | Sévérité |
 | --- | --- | --- |
@@ -192,6 +192,7 @@ amont.
 | text-generation-webui | [`text-generation-webui-internal-api-exposed`](templates/exposure/text-generation-webui-internal-api-exposed.yaml) | high |
 | torchserve | [`torchserve-management-api-open`](templates/exposure/torchserve-management-api-open.yaml) | critical |
 | triton-inference-server | [`triton-inference-server-exposed`](templates/exposure/triton-inference-server-exposed.yaml) | high |
+| truss | [`truss-inference-server-exposed`](templates/exposure/truss-inference-server-exposed.yaml) | high |
 | txtai | [`txtai-api-exposed`](templates/exposure/txtai-api-exposed.yaml) | high |
 | unity_catalog | [`unity-catalog-catalogs-exposed`](templates/exposure/unity-catalog-catalogs-exposed.yaml) | high |
 | unstructured-api | [`unstructured-api-exposed`](templates/exposure/unstructured-api-exposed.yaml) | medium |

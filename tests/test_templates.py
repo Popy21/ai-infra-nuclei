@@ -62058,3 +62058,654 @@ def test_memos_matcher_compiles_and_fires_against_a_live_server():
     ):
         _, lines = scan(health=health, openapi=openapi)
         assert lines == [], (why, lines)
+
+
+# --------------------------------------------------------------------------
+# Truss sert un modèle par une application FastAPI à lui, construite dans
+# truss/templates/server/truss_server.py sans aucun middleware ni dépendance
+# de sécurité. Le constat se lit sur un 404 que le produit réécrit : quand le
+# modèle ne déclare pas de schéma, GET /v1/models/<nom>/schema lève
+# HTTPException(404, "No schema found"), et le gestionnaire d'exceptions de
+# _truss_common/errors.py le rend sous la forme {"error": msg} avec les
+# en-têtes X-BASETEN-ERROR-SOURCE et X-BASETEN-ERROR-CODE.
+#
+# Le piège est double. Un 404 est la réponse la plus commune du web : c'est le
+# couple de l'en-tête X-BASETEN-ERROR-CODE: 600 et du corps réécrit qui nomme
+# le produit, jamais le statut. Et l'en-tête se lit dans header_1, l'en-tête
+# brut que nuclei tient sous req-condition — noms canonisés par Go, une ligne
+# par en-tête terminée par CRLF —, que dsl_matcher_hits ne modélise pas :
+# l'évaluateur de cette section le compose.
+
+TRUSS_TEMPLATE = os.path.join(TEMPLATES_DIR, "exposure",
+                              "truss-inference-server-exposed.yaml")
+
+TRUSS_SCHEMA_ROUTE = "/v1/models/model/schema"
+TRUSS_OPENAPI_ROUTE = "/openapi.json"
+
+# Verbatim, réplique : les en-têtes de GET /v1/models/model/schema dans
+# l'ordre d'émission, en minuscules comme Starlette les écrit, date et
+# content-length mis à part. Les deux en-têtes X-BASETEN sont ceux de
+# _make_baseten_error_headers(_BASETEN_DOWNSTREAM_ERROR_CODE).
+TRUSS_ERROR_HEADERS = (("server", "uvicorn"),
+                       ("x-baseten-error-source", "04"),
+                       ("x-baseten-error-code", "600"),
+                       ("content-type", "application/json"))
+TRUSS_FASTAPI_HEADERS = (("server", "uvicorn"),
+                         ("content-type", "application/json"))
+
+# Verbatim, réplique : le 404 réécrit, 27 octets ; le 503 rendu tant que
+# load() n'a pas fini, 57 octets, avec les mêmes deux en-têtes ; et le 404 de
+# FastAPI sur un chemin que l'application ne monte pas (GET /nope, /docs,
+# /redoc), 22 octets, sans en-tête X-BASETEN.
+TRUSS_SCHEMA_BODY = '{"error":"No schema found"}'
+TRUSS_LOADING_BODY = '{"error":"Schema not available, please try again later."}'
+TRUSS_ROUTER_404_BODY = '{"detail":"Not Found"}'
+
+# Verbatim, réplique : les corps des autres routes GET — r"/" rend true,
+# r"/v1/models/{model_name}", r"/v1/models/{model_name}/loaded" et r"/ping"
+# rendent {}. Le template n'en lit aucune.
+TRUSS_OTHER_GET_BODIES = {"/": "true", "/v1/models/model": "{}",
+                          "/v1/models/model/loaded": "{}", "/ping": "{}"}
+
+# Verbatim, réplique : l'en-tête du document de GET /openapi.json jusqu'à
+# l'accolade de paths, puis les quatorze chemins dans l'ordre du constructeur,
+# avec le résumé et l'operationId de chaque opération. Ce qui suit chaque
+# operationId (tags, parameters, responses) et components ne sont pas
+# recopiés : le document relevé fait 5543 octets, le composé moins, et le
+# matcher ne lit que l'enveloppe, le titre et les clés de paths.
+TRUSS_OPENAPI_HEAD = ('{"openapi":"3.1.0","info":{"title":"Baseten Inference '
+                      'Server","version":"0.1.0"},"paths":{')
+TRUSS_OPENAPI_PATHS = (
+    ("/", (("get", "<Lambda>", "_lambda___get"),)),
+    ("/v1/models/{model_name}",
+     (("get", "Model Ready", "model_ready_v1_models__model_name__get"),)),
+    ("/v1/models/{model_name}/loaded",
+     (("get", "Model Loaded",
+       "model_loaded_v1_models__model_name__loaded_get"),)),
+    ("/v1/models/{model_name}/schema",
+     (("get", "Schema", "schema_v1_models__model_name__schema_get"),)),
+    ("/v1/models/{model_name}:predict",
+     (("post", "Predict", "predict_v1_models__model_name__predict_post"),)),
+    ("/v1/models/{model_name}:predict_binary",
+     (("post", "Predict",
+       "predict_v1_models__model_name__predict_binary_post"),)),
+    ("/v1/chat/completions",
+     (("post", "Chat Completions",
+       "chat_completions_v1_chat_completions_post"),)),
+    ("/v1/completions",
+     (("post", "Completions", "completions_v1_completions_post"),)),
+    ("/v1/embeddings",
+     (("post", "Embeddings", "embeddings_v1_embeddings_post"),)),
+    ("/v1/messages", (("post", "Messages", "messages_v1_messages_post"),)),
+    ("/v1/responses", (("post", "Responses", "responses_v1_responses_post"),)),
+    ("/ping", (("get", "Invocations Ready", "invocations_ready_ping_get"),)),
+    ("/invocations",
+     (("post", "Invocations", "invocations_invocations_post"),)),
+    ("/hot-reload", (("post", "Hot Reload", "hot_reload_hot_reload_post"),)),
+)
+
+
+def truss_openapi(paths=TRUSS_OPENAPI_PATHS, head=TRUSS_OPENAPI_HEAD):
+    """Le document, composé depuis l'en-tête et les chemins relevés."""
+    items = []
+    for path, operations in paths:
+        items.append('"%s":{%s}' % (path, ",".join(
+            '"%s":{"summary":"%s","operationId":"%s"}' % operation
+            for operation in operations)))
+    return head + ",".join(items) + "}}"
+
+
+TRUSS_OPENAPI_BODY = truss_openapi()
+
+# Composé : le document d'une image construite avec un Truss antérieur à
+# v0.15.9, qui n'enregistre pas encore /hot-reload — faux négatif assumé.
+TRUSS_PRE_HOT_RELOAD_OPENAPI_BODY = truss_openapi(paths=tuple(
+    item for item in TRUSS_OPENAPI_PATHS if item[0] != "/hot-reload"))
+
+# Composé depuis truss/templates/control/control/application.py et
+# endpoints.py, non relevé : le serveur de contrôle de la branche live-reload,
+# « FastAPI(title="Truss Live Reload Server", lifespan=lifespan) », et deux de
+# ses routes décorées. C'est lui qui répond sur le port 8080 de cette branche.
+TRUSS_CONTROL_OPENAPI_BODY = truss_openapi(
+    head='{"openapi":"3.1.0","info":{"title":"Truss Live Reload Server",'
+         '"version":"0.1.0"},"paths":{',
+    paths=(("/", (("get", "Index", "index__get"),)),
+           ("/control/truss_hash",
+            (("get", "Truss Hash", "truss_hash_control_truss_hash_get"),))))
+
+# Composé : un FastAPI antérieur à 0.99 écrit OpenAPI 3.0.2, et un
+# intermédiaire réindente ce qu'il relaie.
+TRUSS_OPENAPI_30_BODY = TRUSS_OPENAPI_BODY.replace(
+    '"openapi":"3.1.0"', '"openapi":"3.0.2"', 1)
+TRUSS_REINDENTED_OPENAPI_BODY = json.dumps(
+    json.loads(TRUSS_OPENAPI_BODY), indent=2)
+TRUSS_REINDENTED_SCHEMA_BODY = json.dumps(
+    json.loads(TRUSS_SCHEMA_BODY), indent=2)
+
+# Composé : le document d'une autre application FastAPI, un document qui porte
+# le titre sans les chemins, et le document recopié sous une clé.
+TRUSS_OTHER_FASTAPI_OPENAPI_BODY = truss_openapi(
+    head='{"openapi":"3.1.0","info":{"title":"FastAPI","version":"0.1.0"},'
+         '"paths":{',
+    paths=tuple(item for item in TRUSS_OPENAPI_PATHS
+                if item[0] in ("/", "/v1/chat/completions", "/ping")))
+TRUSS_TITLE_ONLY_OPENAPI_BODY = truss_openapi(paths=tuple(
+    item for item in TRUSS_OPENAPI_PATHS
+    if item[0] not in ("/hot-reload", "/v1/models/{model_name}:predict_binary")))
+TRUSS_QUOTED_OPENAPI_BODY = '{"truss":%s,"checked_at":0}' % TRUSS_OPENAPI_BODY
+
+# Composé : ce qu'un intermédiaire authentifiant rend.
+TRUSS_UNAUTHORIZED_BODY = '{"detail":"Unauthorized"}'
+
+
+def truss_head(status, headers):
+    """
+    L'en-tête brut tel que nuclei le tient dans header_N sous req-condition,
+    relevé sur la réplique : la ligne de statut, puis les en-têtes aux noms
+    canonisés par Go (textproto.CanonicalMIMEHeaderKey), triés, chacun terminé
+    par CRLF, et une ligne vide.
+    """
+    def canonical(name):
+        return "-".join(part[:1].upper() + part[1:].lower()
+                        for part in name.split("-"))
+
+    lines = sorted("%s: %s" % (canonical(name), value)
+                   for name, value in headers)
+    return "HTTP/1.1 %d %s\r\n%s\r\n" % (
+        status, http.HTTPStatus(status).phrase,
+        "".join(line + "\r\n" for line in lines))
+
+
+def truss_dsl_hits(matcher, responses):
+    """
+    Même sémantique que dsl_matcher_hits, avec header_N en plus : chaque
+    réponse est (statut, en-têtes, corps), et header_N reçoit l'en-tête brut
+    que truss_head compose. Le sous-ensemble du langage est le même —
+    contains, trim_space, regex, `&&` et `||`.
+    """
+    env = {
+        "contains": lambda s, sub: sub in s,
+        "trim_space": lambda s: s.strip(),
+        "regex": lambda pattern, s: re.search(pattern, s) is not None,
+    }
+    for i, (status, headers, body) in enumerate(responses, start=1):
+        env[f"status_code_{i}"] = status
+        env[f"body_{i}"] = body
+        env[f"header_{i}"] = truss_head(status, tuple(headers) + (
+            ("content-length", str(len(body.encode("utf-8")))),))
+
+    def hit(expr):
+        python_expr = expr.replace("&&", " and ").replace("||", " or ")
+        return bool(eval(python_expr, {"__builtins__": {}}, env))  # noqa: S307
+
+    exprs = matcher.get("dsl") or []
+    assert exprs, "matcher dsl sans expression"
+    if matcher.get("condition") == "and":
+        return all(hit(e) for e in exprs)
+    return any(hit(e) for e in exprs)
+
+
+def truss_block():
+    doc = load(TRUSS_TEMPLATE)
+    blocks = [b for b in (doc.get("http") or [])
+              if "{{BaseURL}}%s" % TRUSS_SCHEMA_ROUTE in (b.get("path") or [])]
+    assert blocks, (
+        "le template n'interroge pas la route de schéma — c'est pourtant la "
+        "seule des deux lectures qui dit qu'un handler de Truss a répondu"
+    )
+    return blocks[0]
+
+
+def truss_fires(schema=(404, TRUSS_ERROR_HEADERS, TRUSS_SCHEMA_BODY),
+                openapi=(200, TRUSS_FASTAPI_HEADERS, TRUSS_OPENAPI_BODY)):
+    """
+    Range les réponses dans l'ordre des chemins déclarés par le template :
+    c'est cet ordre qui donne son numéro à chaque header_N et body_N.
+    """
+    scenario = {TRUSS_SCHEMA_ROUTE: schema, TRUSS_OPENAPI_ROUTE: openapi}
+    block = truss_block()
+    matchers = block.get("matchers") or []
+    assert matchers, "bloc sans matcher"
+    responses = []
+    for target in block.get("path") or []:
+        route = target.replace("{{BaseURL}}", "")
+        assert route in scenario, (
+            f"le template interroge un chemin non prévu : {route}")
+        responses.append(scenario[route])
+    verdicts = [truss_dsl_hits(m, responses) for m in matchers
+                if m.get("type") == "dsl"]
+    assert verdicts, "aucun matcher dsl : les deux réponses ne sont pas liées"
+    if block.get("matchers-condition") == "or":
+        return any(verdicts)
+    return all(verdicts)
+
+
+def test_truss_fixtures_hold_what_the_replica_returned():
+    """
+    Les corps relevés doivent rendre ce que la réplique a servi, octet pour
+    octet, et l'en-tête composé doit avoir la forme que nuclei a rendue dans
+    header_1 — c'est ce qui autorise à composer les variantes qu'elle n'a pas
+    rendues.
+    """
+    assert len(TRUSS_SCHEMA_BODY.encode("utf-8")) == 27
+    assert len(TRUSS_LOADING_BODY.encode("utf-8")) == 57
+    assert len(TRUSS_ROUTER_404_BODY.encode("utf-8")) == 22
+    assert json.loads(TRUSS_SCHEMA_BODY) == {"error": "No schema found"}
+    assert dict(TRUSS_ERROR_HEADERS)["x-baseten-error-code"] == "600", (
+        "f\"{error_code:03}\" de _BASETEN_DOWNSTREAM_ERROR_CODE = 600")
+    assert dict(TRUSS_ERROR_HEADERS)["x-baseten-error-source"] == "04", (
+        "f\"{_TRUSS_SERVER_SERVICE_ID:02}\" de _TRUSS_SERVER_SERVICE_ID = 4")
+    assert "x-baseten-error-code" not in dict(TRUSS_FASTAPI_HEADERS)
+
+    # Relevé dans header_1 par une sonde nuclei contre la réplique, date et
+    # Connection mises à part.
+    assert truss_head(404, TRUSS_ERROR_HEADERS + (
+        ("content-length", "27"),)) == (
+        "HTTP/1.1 404 Not Found\r\nContent-Length: 27\r\n"
+        "Content-Type: application/json\r\nServer: uvicorn\r\n"
+        "X-Baseten-Error-Code: 600\r\nX-Baseten-Error-Source: 04\r\n\r\n")
+
+    assert TRUSS_OPENAPI_BODY.startswith(TRUSS_OPENAPI_HEAD)
+    document = json.loads(TRUSS_OPENAPI_BODY)
+    assert document["openapi"] == "3.1.0"
+    assert document["info"] == {"title": "Baseten Inference Server",
+                                "version": "0.1.0"}, (
+        "le titre du constructeur, et la version par défaut de FastAPI")
+    assert list(document["paths"]) == [
+        "/", "/v1/models/{model_name}", "/v1/models/{model_name}/loaded",
+        "/v1/models/{model_name}/schema", "/v1/models/{model_name}:predict",
+        "/v1/models/{model_name}:predict_binary", "/v1/chat/completions",
+        "/v1/completions", "/v1/embeddings", "/v1/messages", "/v1/responses",
+        "/ping", "/invocations", "/hot-reload"], list(document["paths"])
+    assert {path for path, item in document["paths"].items()
+            if "get" in item} == {
+        "/", "/v1/models/{model_name}", "/v1/models/{model_name}/loaded",
+        "/v1/models/{model_name}/schema", "/ping"}, (
+        "les seules routes GET du serveur")
+    assert "/v1/websocket" not in document["paths"], (
+        "une route WebSocket n'entre pas dans le document")
+
+    assert set(TRUSS_OTHER_GET_BODIES.values()) == {"true", "{}"}, (
+        "les autres routes GET ne rendent rien qui nomme le produit")
+
+
+def test_truss_reads_only_the_schema_route_and_the_openapi_document():
+    doc = load(TRUSS_TEMPLATE)
+    requested = set()
+    for block in (doc.get("http") or []):
+        assert block.get("method", "GET") == "GET", (
+            "les deux lectures sont des GET : le template ne doit rien envoyer "
+            "à une instance qu'il découvre — chaque POST fait tourner le modèle"
+        )
+        assert not block.get("raw"), (
+            "aucune requête brute : il n'y a pas de corps à envoyer")
+        assert not block.get("headers"), (
+            "aucun en-tête : c'est l'accès anonyme qui est constaté")
+        assert not block.get("extractors"), (
+            "aucune donnée d'instance n'est portée par les deux lectures : le "
+            "404 réécrit est constant et la version du document est celle, par "
+            "défaut, de FastAPI"
+        )
+        for path in (block.get("path") or []):
+            requested.add(path.replace("{{BaseURL}}", ""))
+
+    assert requested == {TRUSS_SCHEMA_ROUTE, TRUSS_OPENAPI_ROUTE}, (
+        f"deux lectures, et seulement elles — {sorted(requested)}")
+
+    for forbidden, why in (
+        (":predict", "les routes de prédiction font tourner le modèle"),
+        ("/hot-reload", "POST /hot-reload recharge le code du modèle — son "
+                        "effet n'est pas relu"),
+        ("/chat/completions", "la surface compatible OpenAI fait tourner le "
+                              "modèle"),
+        ("/v1/completions", "la surface compatible OpenAI fait tourner le "
+                            "modèle"),
+        ("/embeddings", "la surface compatible OpenAI fait tourner le modèle"),
+        ("/v1/messages", "la surface compatible OpenAI fait tourner le modèle"),
+        ("/v1/responses", "la surface compatible OpenAI fait tourner le "
+                          "modèle"),
+        ("/invocations", "l'alias Sagemaker de la prédiction"),
+        ("/websocket", "le WebSocket du modèle"),
+        ("/metrics", "les métriques Prometheus n'ajoutent rien au constat"),
+        ("/control", "les routes du serveur de contrôle de la branche "
+                     "live-reload"),
+    ):
+        for route in requested:
+            assert forbidden not in route, f"{route} : {why}"
+
+    assert truss_block().get("req-condition") is True, (
+        "sans req-condition, header_1 n'existe pas, et aucune des deux "
+        "réponses ne conclut seule"
+    )
+    meta = (doc.get("info") or {}).get("metadata") or {}
+    assert meta.get("vendor") == "baseten"
+    assert meta.get("product") == "truss"
+    assert meta.get("max-request") == 2
+
+
+def test_truss_matcher_needs_the_rewritten_404_and_the_product_schema():
+    block = truss_block()
+    matchers = block.get("matchers") or []
+    assert [m.get("type") for m in matchers] == ["dsl"], (
+        "un seul matcher dsl : l'en-tête, le corps et le document sont lus "
+        "ensemble"
+    )
+    matcher = matchers[0]
+    assert matcher.get("condition") == "and"
+    expressions = matcher.get("dsl") or []
+    assert len(expressions) == 5
+    joined = " ".join(expressions)
+    assert "status_code" not in joined, (
+        "jamais sur le statut HTTP : un 404 est la réponse la plus commune du "
+        "web, et c'est la réécriture du produit qui est lue"
+    )
+    for key in ("x-baseten-error-code", "600", "header_1",
+                r'\"error\"', "No schema found",
+                "Baseten Inference Server",
+                r'\"/v1/models/{model_name}:predict_binary\"',
+                r'\"/hot-reload\"'):
+        assert key in joined, f"le matcher perd {key}"
+
+    for schema, openapi, why in (
+        ((404, TRUSS_ERROR_HEADERS, TRUSS_SCHEMA_BODY),
+         (200, TRUSS_FASTAPI_HEADERS, TRUSS_OPENAPI_BODY),
+         "l'instance relevée"),
+        ((404, (("X-BASETEN-ERROR-CODE", "600"),
+                ("X-BASETEN-ERROR-SOURCE", "04")), TRUSS_SCHEMA_BODY),
+         (200, (), TRUSS_OPENAPI_BODY),
+         "les en-têtes écrits comme dans errors.py"),
+        ((404, TRUSS_ERROR_HEADERS, TRUSS_REINDENTED_SCHEMA_BODY),
+         (200, TRUSS_FASTAPI_HEADERS, TRUSS_REINDENTED_OPENAPI_BODY),
+         "les deux corps réindentés par un intermédiaire"),
+        ((404, TRUSS_ERROR_HEADERS, TRUSS_SCHEMA_BODY + "\n"),
+         (200, TRUSS_FASTAPI_HEADERS, TRUSS_OPENAPI_BODY + "\n"),
+         "un saut de ligne final"),
+        ((404, TRUSS_ERROR_HEADERS, TRUSS_SCHEMA_BODY),
+         (200, TRUSS_FASTAPI_HEADERS, TRUSS_OPENAPI_30_BODY),
+         "un FastAPI qui écrit OpenAPI 3.0.2"),
+        ((200, TRUSS_ERROR_HEADERS, TRUSS_SCHEMA_BODY),
+         (200, TRUSS_FASTAPI_HEADERS, TRUSS_OPENAPI_BODY),
+         "un intermédiaire qui réécrirait le statut — le statut n'est pas lu"),
+    ):
+        assert truss_fires(schema=schema, openapi=openapi), (
+            f"le template ne reconnaît pas {why}")
+
+    for schema, openapi, why in (
+        ((404, TRUSS_FASTAPI_HEADERS, TRUSS_ROUTER_404_BODY),
+         (200, TRUSS_FASTAPI_HEADERS, TRUSS_OPENAPI_BODY),
+         "le 404 de FastAPI, celui d'un chemin que l'application ne monte pas"),
+        ((404, TRUSS_FASTAPI_HEADERS, TRUSS_SCHEMA_BODY),
+         (200, TRUSS_FASTAPI_HEADERS, TRUSS_OPENAPI_BODY),
+         "le corps sans l'en-tête, retiré par un intermédiaire — faux négatif "
+         "assumé"),
+        ((404, (("x-baseten-error-source", "04"),
+                ("x-baseten-error-code", "700")), TRUSS_SCHEMA_BODY),
+         (200, TRUSS_FASTAPI_HEADERS, TRUSS_OPENAPI_BODY),
+         "le code d'erreur client du même produit"),
+        ((503, TRUSS_ERROR_HEADERS, TRUSS_LOADING_BODY),
+         (200, TRUSS_FASTAPI_HEADERS, TRUSS_OPENAPI_BODY),
+         "le 503 de chargement : tant que le modèle n'est pas prêt, "
+         "l'inférence est refusée aussi"),
+        ((404, TRUSS_ERROR_HEADERS,
+          '{"error":"No schema found","model":"model"}'),
+         (200, TRUSS_FASTAPI_HEADERS, TRUSS_OPENAPI_BODY),
+         "un objet qui ne s'arrête pas à la clé error"),
+        ((200, TRUSS_FASTAPI_HEADERS, "{}"),
+         (200, TRUSS_FASTAPI_HEADERS, TRUSS_OPENAPI_BODY),
+         "un modèle qui déclare un schéma et le rend en 200 — faux négatif "
+         "assumé, le document rendu n'est pas lu"),
+        ((401, (), TRUSS_UNAUTHORIZED_BODY),
+         (200, TRUSS_FASTAPI_HEADERS, TRUSS_OPENAPI_BODY),
+         "une route de schéma gardée par un intermédiaire"),
+        ((404, TRUSS_ERROR_HEADERS, TRUSS_SCHEMA_BODY),
+         (404, TRUSS_FASTAPI_HEADERS, TRUSS_ROUTER_404_BODY),
+         "un déploiement dont /openapi.json est coupé — faux négatif assumé"),
+        ((404, TRUSS_ERROR_HEADERS, TRUSS_SCHEMA_BODY),
+         (200, TRUSS_FASTAPI_HEADERS, TRUSS_PRE_HOT_RELOAD_OPENAPI_BODY),
+         "une image antérieure à v0.15.9, sans /hot-reload — faux négatif "
+         "assumé"),
+        ((404, TRUSS_ERROR_HEADERS, TRUSS_SCHEMA_BODY),
+         (200, TRUSS_FASTAPI_HEADERS, TRUSS_CONTROL_OPENAPI_BODY),
+         "le document du serveur de contrôle de la branche live-reload"),
+        ((404, TRUSS_ERROR_HEADERS, TRUSS_SCHEMA_BODY),
+         (200, TRUSS_FASTAPI_HEADERS, TRUSS_OTHER_FASTAPI_OPENAPI_BODY),
+         "le document d'une autre application FastAPI"),
+        ((404, TRUSS_ERROR_HEADERS, TRUSS_SCHEMA_BODY),
+         (200, TRUSS_FASTAPI_HEADERS, TRUSS_TITLE_ONLY_OPENAPI_BODY),
+         "un document qui porte le titre sans les deux chemins"),
+        ((404, TRUSS_ERROR_HEADERS, TRUSS_SCHEMA_BODY),
+         (200, TRUSS_FASTAPI_HEADERS, TRUSS_QUOTED_OPENAPI_BODY),
+         "le document recopié sous une clé par une supervision"),
+        ((404, TRUSS_ERROR_HEADERS, TRUSS_SCHEMA_BODY),
+         (401, (), TRUSS_UNAUTHORIZED_BODY),
+         "un document gardé par un intermédiaire"),
+    ):
+        assert not truss_fires(schema=schema, openapi=openapi), (
+            f"le template conclut sur {why}")
+
+
+def test_truss_reads_the_error_code_as_a_header_line_and_nothing_else():
+    """
+    L'expression lit une ligne d'en-tête entière : ni un corps qui citerait
+    l'en-tête, ni un en-tête voisin dont le nom commence pareil, ni une valeur
+    qui commence par 600 ne passent.
+    """
+    for headers, body, why in (
+        ((), "X-BASETEN-ERROR-CODE: 600\n" + TRUSS_SCHEMA_BODY,
+         "un corps qui cite l'en-tête"),
+        ((("x-baseten-error-code-upstream", "600"),), TRUSS_SCHEMA_BODY,
+         "un en-tête dont le nom prolonge le sien"),
+        ((("x-baseten-error-code", "6000"),), TRUSS_SCHEMA_BODY,
+         "une valeur qui commence par 600"),
+        ((("x-upstream-baseten-error-code", "600"),), TRUSS_SCHEMA_BODY,
+         "un en-tête dont le nom le contient sans commencer par lui"),
+    ):
+        assert not truss_fires(schema=(404, headers, body)), (
+            f"le template conclut sur {why}")
+    assert truss_fires(schema=(404, (("x-baseten-error-code", " 600 "),),
+                               TRUSS_SCHEMA_BODY)), (
+        "les blancs autour de la valeur ne font pas partie de la valeur")
+
+
+def test_truss_states_what_the_product_itself_documents():
+    info = load(TRUSS_TEMPLATE)["info"]
+    description = re.sub(r"\s+", " ", info["description"])
+    for quote in (
+            'FastAPI(title="Baseten Inference Server", docs_url=None, '
+            'redoc_url=None, default_response_class=ORJSONResponse, '
+            'lifespan=lifespan, routes=[...], exception_handlers={exc: '
+            'errors.exception_handler for exc in errors.HANDLED_EXCEPTIONS})',
+            "async def schema(self, model_name: str) -> dict:",
+            'HTTPException(status_code=404, detail="No schema found")',
+            "if isinstance(exc, fastapi.HTTPException):",
+            "_make_baseten_response(exc.status_code, exc.detail, "
+            "_BASETEN_DOWNSTREAM_ERROR_CODE)",
+            'content={"error": msg}',
+            "_TRUSS_SERVER_SERVICE_ID = 4",
+            "_BASETEN_DOWNSTREAM_ERROR_CODE = 600",
+            '"X-BASETEN-ERROR-SOURCE": f"{_TRUSS_SERVER_SERVICE_ID:02}"',
+            '"X-BASETEN-ERROR-CODE": f"{error_code:03}"',
+            "Depends(parse_body)",
+            'FastAPIRoute(r"/", lambda: True)',
+            'http_port = int(os.environ.get("INFERENCE_SERVER_PORT", "8080"))',
+            "TrussServer(http_port, CONFIG_FILE).start()",
+            'ENV INFERENCE_SERVER_PORT="8080"',
+            'ENV CONTROL_SERVER_PORT="8080"',
+            'FastAPI(title="Truss Live Reload Server", lifespan=lifespan)',
+            'export BASETEN_API_KEY="paste-your-api-key-here"'):
+        assert quote in description, (
+            f"ce qui fonde le constat est relevé à la source — {quote}")
+    for marker in ('{"error":"No schema found"}', "27 octets",
+                   "x-baseten-error-code: 600", '{"detail":"Not Found"}',
+                   '{"error":"Schema not available, please try again later."}',
+                   "5543 octets", "v0.15.9", "#2298", "aucun openapi_url",
+                   "add_middleware"):
+        assert marker in description, (
+            f"ce qui décide de la forme du matcher — {marker}")
+    assert "Relevé sur une réplique" in description, (
+        "le template dit où s'arrête ce qui a été observé")
+    assert "Limites." in description, (
+        "les faux négatifs assumés — schéma déclaré, image antérieure à "
+        "/hot-reload, branche live-reload — sont dits"
+    )
+
+    impact = re.sub(r"\s+", " ", info["impact"])
+    for marker in (":predict_binary", "/v1/chat/completions", "/v1/embeddings",
+                   "/v1/messages", "/v1/responses", "/invocations",
+                   "self.check_healthy()", "POST /hot-reload",
+                   "son effet n'est pas relu"):
+        assert marker in impact, f"l'impact relevé dans le code — {marker}"
+
+    remediation = re.sub(r"\s+", " ", info["remediation"])
+    assert "Il n'y a pas de réglage d'authentification à poser" in remediation, (
+        "truss_server.py n'en a aucun : proposer d'en activer un enverrait "
+        "l'exploitant chercher un réglage qui n'existe pas"
+    )
+    for marker in ("127.0.0.1:8080:8080", "reverse proxy", "/hot-reload"):
+        assert marker in remediation, f"la remédiation perd {marker}"
+    assert info["severity"] == "high"
+
+
+def test_truss_and_the_other_openapi_readers_of_the_pack_stay_apart():
+    """
+    Le pack lit déjà /openapi.json sur d'autres produits. Chacun doit refuser
+    le document de l'autre, et Cog, l'autre serveur de modèle empaqueté, ne
+    doit rien lire dans les routes que Truss sert.
+    """
+    for body, why in ((GRAPHITI_OPENAPI_BODY, "Graphiti"),
+                      (PARLANT_OPENAPI_BODY, "Parlant"),
+                      (MEMOS_OPENAPI_BODY, "MemOS")):
+        assert not truss_fires(openapi=(200, TRUSS_FASTAPI_HEADERS, body)), (
+            f"le template Truss lit le schéma de {why} comme le sien")
+    assert not graphiti_fires(openapi=(200, TRUSS_OPENAPI_BODY)), (
+        "le template Graphiti lit le schéma de Truss comme le sien")
+    assert not parlant_fires(openapi=(200, TRUSS_OPENAPI_BODY)), (
+        "le template Parlant lit le schéma de Truss comme le sien")
+    assert not memos_fires(openapi=(200, TRUSS_OPENAPI_BODY)), (
+        "le template MemOS lit le schéma de Truss comme le sien")
+    assert not cog_fires(index=(200, TRUSS_OTHER_GET_BODIES["/"]),
+                         health=(404, TRUSS_ROUTER_404_BODY)), (
+        "le template Cog lit les réponses de Truss comme les siennes")
+
+
+@pytest.mark.skipif(shutil.which("nuclei") is None, reason="nuclei absent")
+def test_truss_matcher_compiles_and_fires_against_a_live_server():
+    """
+    `truss_fires` rejoue le matcher en Python, avec un header_N composé : seul
+    un scan contre un vrai serveur dit que nuclei canonise bien les noms
+    d'en-tête que Starlette émet en minuscules, que le lexer lit les motifs
+    pareil — les accolades de {model_name} comprises —, que le moteur n'émet
+    que les deux GET déclarés sans en-tête d'authentification, et qu'aucun
+    autre template du pack ne déclenche sur ce serveur.
+    """
+    def scan(schema=(404, TRUSS_ERROR_HEADERS, TRUSS_SCHEMA_BODY),
+             openapi=(200, TRUSS_FASTAPI_HEADERS, TRUSS_OPENAPI_BODY),
+             templates=TRUSS_TEMPLATE):
+        seen = []
+        replies = {TRUSS_SCHEMA_ROUTE: schema, TRUSS_OPENAPI_ROUTE: openapi}
+        for route, body in TRUSS_OTHER_GET_BODIES.items():
+            replies[route] = (200, TRUSS_FASTAPI_HEADERS, body)
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                seen.append((self.command, self.path,
+                             self.headers.get("Cookie"),
+                             self.headers.get("Authorization")))
+                if self.command == "GET" and self.path in replies:
+                    self.reply(*replies[self.path])
+                else:
+                    self.reply(404, TRUSS_FASTAPI_HEADERS,
+                               TRUSS_ROUTER_404_BODY)
+
+            # Toute autre méthode est consignée : le template n'en émet pas.
+            do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = do_GET
+            do_OPTIONS = do_GET
+
+            def reply(self, code, headers, body):
+                data = body.encode("utf-8")
+                self.send_response_only(code)
+                # Les noms tels que l'appelant les donne — en minuscules pour
+                # ce que la réplique a rendu, comme Starlette les écrit.
+                for name, value in headers:
+                    self.send_header(name, value)
+                self.send_header("content-length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            r = subprocess.run(
+                ["nuclei", "-t", templates,
+                 "-u", "http://127.0.0.1:%d" % server.server_port,
+                 "-duc", "-auth=false", "-jsonl", "-silent"],
+                capture_output=True, text=True, timeout=180,
+                stdin=subprocess.DEVNULL,
+            )
+        finally:
+            server.shutdown()
+        assert r.returncode == 0, r.stdout + r.stderr
+        lines = [json.loads(line) for line in r.stdout.splitlines()
+                 if line.strip()]
+        return seen, lines
+
+    seen, lines = scan()
+    assert sorted(seen) == sorted([
+        ("GET", TRUSS_SCHEMA_ROUTE, None, None),
+        ("GET", TRUSS_OPENAPI_ROUTE, None, None)]), (
+        f"deux GET, sans cookie ni en-tête d'autorisation — {seen}")
+    assert [item.get("template-id") for item in lines] == [
+        "truss-inference-server-exposed"], r"un seul constat"
+    assert [item.get("matcher-name") for item in lines] == [
+        "truss-inference-server"], "le matcher ne déclenche pas sur la réplique"
+
+    for schema, openapi, why in (
+        ((404, (("X-BASETEN-ERROR-SOURCE", "04"),
+                ("X-BASETEN-ERROR-CODE", "600")), TRUSS_SCHEMA_BODY),
+         (200, TRUSS_FASTAPI_HEADERS, TRUSS_OPENAPI_BODY),
+         "les en-têtes en capitales"),
+        ((404, TRUSS_ERROR_HEADERS, TRUSS_REINDENTED_SCHEMA_BODY),
+         (200, TRUSS_FASTAPI_HEADERS, TRUSS_REINDENTED_OPENAPI_BODY),
+         "les corps réindentés"),
+    ):
+        _, lines = scan(schema=schema, openapi=openapi)
+        assert [item.get("matcher-name") for item in lines] == [
+            "truss-inference-server"], (why, lines)
+
+    for schema, openapi, why in (
+        ((404, TRUSS_FASTAPI_HEADERS, TRUSS_ROUTER_404_BODY),
+         (200, TRUSS_FASTAPI_HEADERS, TRUSS_OPENAPI_BODY),
+         "le 404 de FastAPI"),
+        ((404, TRUSS_FASTAPI_HEADERS, TRUSS_SCHEMA_BODY),
+         (200, TRUSS_FASTAPI_HEADERS, TRUSS_OPENAPI_BODY),
+         "le corps sans l'en-tête"),
+        ((404, (("x-baseten-error-code", "700"),), TRUSS_SCHEMA_BODY),
+         (200, TRUSS_FASTAPI_HEADERS, TRUSS_OPENAPI_BODY),
+         "le code d'erreur client"),
+        ((503, TRUSS_ERROR_HEADERS, TRUSS_LOADING_BODY),
+         (200, TRUSS_FASTAPI_HEADERS, TRUSS_OPENAPI_BODY),
+         "le 503 de chargement"),
+        ((404, TRUSS_ERROR_HEADERS, TRUSS_SCHEMA_BODY),
+         (200, TRUSS_FASTAPI_HEADERS, TRUSS_CONTROL_OPENAPI_BODY),
+         "le serveur de contrôle live-reload"),
+        ((404, TRUSS_ERROR_HEADERS, TRUSS_SCHEMA_BODY),
+         (200, TRUSS_FASTAPI_HEADERS, TRUSS_PRE_HOT_RELOAD_OPENAPI_BODY),
+         "une image sans /hot-reload"),
+        ((404, TRUSS_ERROR_HEADERS, TRUSS_SCHEMA_BODY),
+         (404, TRUSS_FASTAPI_HEADERS, TRUSS_ROUTER_404_BODY),
+         "un document coupé"),
+    ):
+        _, lines = scan(schema=schema, openapi=openapi)
+        assert lines == [], (why, lines)
+
+    # Le pack entier contre le même serveur : seul ce template conclut.
+    _, lines = scan(templates=TEMPLATES_DIR)
+    assert [item.get("template-id") for item in lines] == [
+        "truss-inference-server-exposed"], [
+        item.get("template-id") for item in lines]

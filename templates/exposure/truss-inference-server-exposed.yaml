@@ -1,0 +1,221 @@
+id: truss-inference-server-exposed
+
+info:
+  name: Truss - Unauthenticated Baseten Inference Server Exposed
+  author: popy21
+  severity: high
+  description: |
+    Truss (basetenlabs/truss, « The simplest way to serve AI/ML models in
+    production », 1 251 étoiles, licence MIT, dépôt non archivé, dernier envoi
+    le 2026-12-05) est le format de paquetage et le serveur d'inférence open
+    source de Baseten. C'est un produit distinct de Cog et de LitServe, que le
+    pack couvre déjà : l'image construite depuis
+    truss/templates/server.Dockerfile.jinja lance « /app/main.py », qui sert le
+    modèle par une application FastAPI à lui.
+    Les déploiements hébergés par Baseten sont placés derrière la plateforme,
+    que le README appelle avec une clé (« export
+    BASETEN_API_KEY="paste-your-api-key-here" », « api_key=os.environ["BASETEN_API_KEY"] »).
+    Le cas visé est le conteneur Truss auto-hébergé, et son serveur n'a pas
+    d'authentification à activer : truss/templates/server/truss_server.py ne
+    contient aucun add_middleware ni @app.middleware, et le seul « Depends( »
+    du fichier est « Depends(parse_body) », qui ne fait que lire le corps de la
+    requête (« return await request.body() »).
+    L'application est construite par « FastAPI(title="Baseten Inference
+    Server", docs_url=None, redoc_url=None,
+    default_response_class=ORJSONResponse, lifespan=lifespan, routes=[...],
+    exception_handlers={exc: errors.exception_handler for exc in
+    errors.HANDLED_EXCEPTIONS}) ». La route lue est
+    « FastAPIRoute(r"/v1/models/{model_name}/schema", self._endpoints.schema,
+    methods=["GET"], tags=["V1"]) », dont le handler « async def schema(self,
+    model_name: str) -> dict: » ne lit pas model_name : quand le modèle ne
+    déclare pas de schéma Truss et qu'il est prêt, il lève
+    « HTTPException(status_code=404, detail="No schema found") ».
+    Ce 404 n'est pas celui de FastAPI. Le gestionnaire d'exceptions du produit,
+    truss/templates/server/_truss_common/errors.py, le réécrit — « if
+    isinstance(exc, fastapi.HTTPException): » puis
+    « _make_baseten_response(exc.status_code, exc.detail,
+    _BASETEN_DOWNSTREAM_ERROR_CODE) », qui rend « JSONResponse(
+    status_code=http_status, content={"error": msg},
+    headers=_make_baseten_error_headers(baseten_error_code)) », avec
+    « _TRUSS_SERVER_SERVICE_ID = 4 », « _BASETEN_DOWNSTREAM_ERROR_CODE = 600 »,
+    « "X-BASETEN-ERROR-SOURCE": f"{_TRUSS_SERVER_SERVICE_ID:02}" » et
+    « "X-BASETEN-ERROR-CODE": f"{error_code:03}" ». C'est le couple de cet
+    en-tête X-BASETEN-ERROR-CODE: 600 et du corps {"error":"No schema found"}
+    qui est matché, jamais le statut HTTP. Les autres routes GET du serveur
+    ne sont pas lues : « FastAPIRoute(r"/", lambda: True) » rend true, et
+    r"/v1/models/{model_name}", r"/v1/models/{model_name}/loaded" et r"/ping"
+    rendent {} — rien qui nomme le produit.
+    La confirmation vient de GET /openapi.json : docs_url=None et
+    redoc_url=None sont passés au constructeur, mais aucun openapi_url, donc
+    le document reste servi. Il porte "title":"Baseten Inference Server" et
+    les chemins r"/v1/models/{model_name}:predict_binary" et r"/hot-reload",
+    que le constructeur enregistre et qu'aucune autre API ne déclare.
+    Relevé sur une réplique : truss_server.py, main.py, model_wrapper.py,
+    requirements.txt, _truss_common/ et _truss_shared/ (truss/templates/shared)
+    amont intacts, identiques octet pour octet à la branche main du
+    2026-12-05, sous Python 3.12.8, FastAPI 0.124.4, Starlette 0.50.0,
+    uvicorn 0.55.0 et pydantic 2.14.4. Seuls config.yaml et le modèle
+    (une classe dont predict renvoie son entrée, sans annotation de type) sont
+    à la réplique, et un lanceur à part force host="127.0.0.1" dans
+    uvicorn.Config sans toucher main.py. Sans aucun en-tête, GET
+    /v1/models/model/schema rend 404, x-baseten-error-source: 04,
+    x-baseten-error-code: 600, content-type: application/json, 27 octets,
+    {"error":"No schema found"} ; GET /v1/models/anything/schema rend
+    exactement la même chose. GET /openapi.json rend 200, application/json,
+    5543 octets, ouvert par {"openapi":"3.1.0","info":{"title":"Baseten
+    Inference Server","version":"0.1.0"},"paths":{ et portant quatorze
+    chemins, dont /v1/models/{model_name}:predict_binary et /hot-reload. Sur
+    un chemin que l'application ne monte pas — GET /nope, GET /docs, GET
+    /redoc —, la réponse est le 404 de FastAPI, 22 octets,
+    {"detail":"Not Found"}, sans aucun en-tête X-BASETEN : c'est la réécriture
+    du produit, et non un 404 quelconque, que le template lit. Tant que
+    load() n'a pas fini, la même route rend 503, avec les mêmes deux
+    en-têtes, et {"error":"Schema not available, please try again later."},
+    57 octets.
+    Hôte et port. truss/templates/server/main.py fait « http_port =
+    int(os.environ.get("INFERENCE_SERVER_PORT", "8080")) » puis
+    « TrussServer(http_port, CONFIG_FILE).start() », et « uvicorn.Config(...) »
+    porte host="0.0.0.0", port=self._http_port, workers=1, loop="uvloop" :
+    toutes les interfaces du conteneur. Le Dockerfile.jinja fixe « ENV
+    INFERENCE_SERVER_PORT="8080" » et ne comporte pas de ligne EXPOSE ; la
+    branche live-reload pose « ENV CONTROL_SERVER_PORT="8080" » et « ENV
+    INFERENCE_SERVER_PORT="8090" ».
+    Limites. Un modèle qui déclare un schéma Truss fait rendre au handler
+    « self._model.truss_schema.serialize() » au lieu du 404, et le template
+    ne conclut pas — faux négatif assumé ; les champs de ce document ne sont
+    pas lus ici. Le 503 de chargement n'est pas retenu : tant que le modèle
+    n'est pas prêt, check_healthy() refuse aussi l'inférence (« raise
+    errors.ModelNotReady(self._model.name) »). La route /hot-reload n'est
+    enregistrée que depuis le commit « Add hot-reload support for model code
+    patches (#2298) » du 2026-03-24 — présente dans v0.15.9, publiée le
+    2026-03-26, absente de v0.15.8 : une image construite avec un Truss plus
+    ancien ne la déclare pas et n'est pas signalée — faux négatif assumé. La branche live-reload
+    place devant le serveur d'inférence un serveur de contrôle,
+    « FastAPI(title="Truss Live Reload Server", lifespan=lifespan) », qui ne
+    relaie que « control_app.add_route("/v1/{path:path}", proxy_http, ["GET",
+    "POST"]) » et /metrics/ : son /openapi.json est le sien, et le template
+    ne conclut pas non plus sur cette branche. Un intermédiaire qui
+    retirerait les en-têtes X-BASETEN, qui couperait /openapi.json ou qui en
+    changerait le titre ne donne pas de constat. model_wrapper.py n'a pas été
+    lu au-delà de ce qu'en appelle truss_server.py, et l'effet de POST
+    /hot-reload n'est pas relu ici.
+  impact: |
+    Le constat est qu'un serveur dont le code ne porte aucune authentification
+    répond à un appelant anonyme, et ce serveur fait tourner le modèle de
+    l'exploitant, le plus souvent sur un GPU.
+    Sur la même surface sans identité, le constructeur enregistre POST
+    /v1/models/{model_name}:predict et POST
+    /v1/models/{model_name}:predict_binary, la surface compatible OpenAI —
+    POST /v1/chat/completions, /v1/completions, /v1/embeddings, /v1/messages
+    et /v1/responses — et l'alias Sagemaker POST /invocations. Toutes passent
+    par « _execute_request », qui ne contrôle que l'état du modèle
+    (« self.check_healthy() ») avant d'appeler la méthode correspondante du
+    modèle : n'importe quel appelant obtient de l'inférence gratuite sur le
+    matériel et aux frais de l'exploitant, et ce que le modèle rend. Le
+    WebSocket /v1/websocket, quand le modèle en implémente un, n'appelle lui
+    aussi que « self.check_healthy() ». POST /hot-reload est ouvert sur la
+    même surface — son effet n'est pas relu ici. Aucune de ces routes n'est
+    appelée par ce template, qui ne fait que deux lectures en GET.
+  remediation: |
+    Il n'y a pas de réglage d'authentification à poser sur ce serveur :
+    truss_server.py n'en a aucun, et l'authentification d'un modèle Truss est
+    celle de la plateforme Baseten quand elle l'héberge. Un conteneur
+    auto-hébergé se ferme donc par ce qui l'entoure.
+    Ne pas publier le port 8080 du conteneur sur une interface non maîtrisée :
+    uvicorn y écoute sur 0.0.0.0, le Dockerfile ne déclare pas de port, et
+    c'est le « -p » de docker run ou le service Kubernetes qui décide de ce
+    qui est joignable — le lier à 127.0.0.1 (« -p 127.0.0.1:8080:8080 ») ou
+    à un réseau interne. Quand le modèle doit rester atteignable de
+    l'extérieur, le placer derrière un reverse proxy ou une passerelle qui
+    authentifie toutes les routes, pas seulement les routes de prédiction :
+    la surface compatible OpenAI, /invocations, /v1/websocket et /hot-reload
+    sont servies par la même application.
+    Après une exposition, relire la consommation du GPU et les journaux du
+    conteneur pour y repérer des appels que l'exploitant n'a pas émis, et
+    reconstruire l'image si l'exploitant n'est pas certain du code de modèle
+    qu'elle sert. Vérifier enfin depuis l'extérieur que GET
+    /v1/models/model/schema et GET /openapi.json ne répondent plus.
+  reference:
+    - https://github.com/basetenlabs/truss
+    - https://github.com/basetenlabs/truss/blob/main/README.md
+    - https://github.com/basetenlabs/truss/blob/main/truss/templates/server/truss_server.py
+    - https://github.com/basetenlabs/truss/blob/main/truss/templates/server/_truss_common/errors.py
+    - https://github.com/basetenlabs/truss/blob/main/truss/templates/server/main.py
+    - https://github.com/basetenlabs/truss/blob/main/truss/templates/server.Dockerfile.jinja
+    - https://github.com/basetenlabs/truss/blob/main/truss/templates/control/control/application.py
+    - https://github.com/basetenlabs/truss/blob/main/truss/templates/control/control/endpoints.py
+    - https://github.com/basetenlabs/truss/pull/2298
+  metadata:
+    max-request: 2
+    vendor: baseten
+    product: truss
+  tags: ai,ml,inference,truss,baseten,exposure,unauth
+
+http:
+  # Deux lectures, toutes deux en GET, sans corps ni en-tête.
+  #
+  # GET /v1/models/model/schema porte le constat : le handler ne lit pas le nom
+  # de modèle — « model » vaut n'importe quel autre, la réplique rend la même
+  # réponse sur /v1/models/anything/schema —, et le 404 qu'il lève est réécrit
+  # par le gestionnaire d'exceptions du produit, en-têtes X-BASETEN compris.
+  # Une réécriture de cette forme ne sort que d'un handler de cette application
+  # qui a tourné pour un appelant sans identité.
+  #
+  # GET /openapi.json nomme l'application : le constructeur désactive docs_url
+  # et redoc_url, pas openapi_url, et le document porte le titre que le
+  # constructeur passe avec deux chemins qu'aucune autre API ne déclare.
+  #
+  # En lecture seule, et strictement. Le même serveur sert les routes de
+  # prédiction, la surface compatible OpenAI, /invocations, le WebSocket et
+  # POST /hot-reload : aucune n'est appelée.
+  - method: GET
+    path:
+      - "{{BaseURL}}/v1/models/model/schema"
+      - "{{BaseURL}}/openapi.json"
+
+    # req-condition accumule header_N et body_N pour que la preuve porte sur
+    # les deux réponses à la fois : la réécriture du 404 dit qu'un handler de
+    # Truss a répondu, le document de schéma dit de quelle application il
+    # s'agit, et aucune des deux ne conclut seule.
+    req-condition: true
+
+    matchers:
+      - type: dsl
+        name: truss-inference-server
+        condition: and
+        dsl:
+          # L'en-tête que _make_baseten_error_headers() pose sur la réponse :
+          # « f"{error_code:03}" » de _BASETEN_DOWNSTREAM_ERROR_CODE = 600.
+          # Sous req-condition, header_1 est l'en-tête brut de la réponse, noms
+          # canonisés par Go (X-Baseten-Error-Code, alors que Starlette les
+          # émet en minuscules), une ligne par en-tête terminée par CRLF : le
+          # motif est donc insensible à la casse et ancré à la ligne. Ancré à
+          # la valeur aussi : 700, le code d'erreur client du même produit,
+          # n'est pas lu comme 600.
+          - 'regex("(?im)^x-baseten-error-code:[ \\t]*600[ \\t]*\\r?$", header_1)'
+
+          # Le corps que « content={"error": msg} » construit depuis
+          # « detail="No schema found" », ancré aux deux bouts du corps
+          # détouré : l'objet entier, à une clé. Le 404 de FastAPI sur une
+          # route inconnue rend {"detail":"Not Found"}, et le 503 de
+          # chargement porte un autre message : ni l'un ni l'autre ne passe.
+          # Aucune expression ne lit status_code_1.
+          - 'regex("^\\{\\s*\"error\"\\s*:\\s*\"No schema found\"\\s*\\}$", trim_space(body_1))'
+
+          # L'enveloppe du document OpenAPI, ancrée au début du corps détouré :
+          # get_openapi() pose "openapi" puis "info". La version du schéma
+          # n'est pas contrainte au-delà du triplet — 3.1.0 sur la lignée
+          # relevée. L'ancrage écarte une page ou une supervision qui recopierait
+          # le document sous une clé à elle.
+          - 'regex("^\\{\\s*\"openapi\"\\s*:\\s*\"3\\.[0-9]+\\.[0-9]+\"\\s*,\\s*\"info\"\\s*:\\s*\\{", trim_space(body_2))'
+
+          # Le titre que le constructeur passe, guillemet fermant compris : le
+          # serveur de contrôle de la branche live-reload s'appelle « Truss
+          # Live Reload Server », et un titre qui commencerait pareil sans s'y
+          # arrêter n'est pas celui-ci.
+          - 'regex("\"title\"\\s*:\\s*\"Baseten Inference Server\"", body_2)'
+
+          # Et les deux chemins que le constructeur enregistre et qu'aucune
+          # autre API ne déclare, guillemets compris, donc comme clés de
+          # l'objet paths et non comme mots cités ailleurs.
+          - 'contains(body_2, "\"/v1/models/{model_name}:predict_binary\"") && contains(body_2, "\"/hot-reload\"")'
