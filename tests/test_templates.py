@@ -62709,3 +62709,675 @@ def test_truss_matcher_compiles_and_fires_against_a_live_server():
     assert [item.get("template-id") for item in lines] == [
         "truss-inference-server-exposed"], [
         item.get("template-id") for item in lines]
+
+
+# --------------------------------------------------------------------------
+# KAITO RAGEngine sert, sous l'opérateur Kubernetes, une application FastAPI
+# sans aucune dépendance de sécurité : presets/ragengine/main.py ne contient
+# aucun Depends(, et son seul middleware ne fait que compter des métriques.
+# Le template enchaîne quatre GET — /health, /openapi.json, /indexes, puis un
+# document du premier index au nom sûr — et rend l'un de deux constats : le
+# corpus est lisible (ragengine-documents), ou seul l'inventaire l'est
+# (ragengine-indexes).
+#
+# Le piège est dans l'enchaînement. Sous req-condition, le matcher est relu
+# après chaque réponse ; une expression qui lit une réponse pas encore reçue
+# est fausse ; et la quatrième requête ne part pas quand l'extracteur ne
+# désigne aucun index. Les branches doivent conclure une seule fois, sur la
+# bonne réponse : kaito_scan rejoue cette marche, et le scan contre un vrai
+# serveur dit si nuclei la fait pareil.
+
+KAITO_TEMPLATE = os.path.join(TEMPLATES_DIR, "exposure",
+                              "kaito-ragengine-documents-exposed.yaml")
+
+KAITO_HEALTH_ROUTE = "/health"
+KAITO_OPENAPI_ROUTE = "/openapi.json"
+KAITO_INDEXES_ROUTE = "/indexes"
+KAITO_DOCUMENTS_ROUTE = "/indexes/%s/documents?limit=1&max_text_length=1"
+
+# Verbatim, réplique : HealthStatus(status="Healthy"), 34 octets — detail,
+# jamais posé par le handler, sérialisé à null.
+KAITO_HEALTH_BODY = '{"status":"Healthy","detail":null}'
+
+# Verbatim, réplique : l'inventaire d'une instance neuve, puis celui d'après
+# deux POST /index, 22 octets. « my index » ne tient pas dans un segment de
+# chemin sans encodage ; « kb_docs » est l'index que l'extracteur désigne.
+KAITO_EMPTY_INDEXES_BODY = "[]"
+KAITO_INDEXES_BODY = '["kb_docs","my index"]'
+KAITO_INDEX = "kb_docs"
+
+# Verbatim, réplique : GET /indexes/kb_docs/documents?limit=1&max_text_length=1,
+# 280 octets — un document, un caractère de texte, is_truncated à true, et
+# total_items qui compte l'index entier.
+KAITO_DOCUMENTS_BODY = (
+    '{"documents":[{"doc_id":"4dfb96bebfb087a071fa585edda81ed3b18ebd612e09c016'
+    'a89f7c6f245fde14","text":"R","metadata":{"author":"replica","category":'
+    '"test"},"hash_value":"e283fbfcf0fea2d3601aa8f671925f176197ff5b62fc4bc66d'
+    '65dbfe52609e1f","is_truncated":true}],"count":1,"total_items":2}')
+
+# Verbatim, réplique : la même route sans paramètre — ce que rendrait un
+# serveur qui ignorerait limit et max_text_length : les deux documents, texte
+# entier.
+KAITO_FULL_DOCUMENTS_BODY = (
+    '{"documents":[{"doc_id":"4dfb96bebfb087a071fa585edda81ed3b18ebd612e09c016'
+    'a89f7c6f245fde14","text":"Replica document one, synthetic text.",'
+    '"metadata":{"author":"replica","category":"test"},"hash_value":"e283fbfc'
+    'f0fea2d3601aa8f671925f176197ff5b62fc4bc66d65dbfe52609e1f","is_truncated"'
+    ':false},{"doc_id":"fd20670b6b024ff12e32d3dc8d0930fc60298a8375642b40f7176'
+    'ad50b13aa59","text":"Second synthetic document.","metadata":{},'
+    '"hash_value":"7efa6da069e68e39cd8ac70c2b55000ce6e5270ccce490c9c73bc02375'
+    '296e7c","is_truncated":false}],"count":2,"total_items":2}')
+
+# Verbatim, réplique : un index vidé par ses suppressions, 42 octets ; un index
+# inconnu ; et le 404 de FastAPI sur un chemin que l'application ne monte pas.
+KAITO_EMPTY_DOCUMENTS_BODY = '{"documents":[],"count":0,"total_items":0}'
+KAITO_UNKNOWN_INDEX_BODY = '{"detail":"No such index: \'missing\' exists."}'
+KAITO_ROUTER_404_BODY = '{"detail":"Not Found"}'
+
+# Verbatim, réplique : l'en-tête du document de GET /openapi.json jusqu'à
+# l'accolade de paths, puis les onze chemins dans l'ordre des décorateurs,
+# avec le résumé et l'operationId de chaque opération. Le reste — description,
+# paramètres, réponses, components — n'est pas recopié : le document relevé
+# fait 25707 octets, et le matcher ne lit que l'enveloppe, le titre et les
+# clés de paths.
+KAITO_OPENAPI_HEAD = ('{"openapi":"3.1.0","info":{"title":"KAITO RAG Engine",'
+                      '"version":"0.1.0"},"paths":{')
+KAITO_OPENAPI_PATHS = (
+    ("/metrics", (("get", "Metrics", "get_metrics"),)),
+    ("/health", (("get", "Health Check for RAG Engine", "get_health"),)),
+    ("/index", (("post", "Index Documents", "create_index"),)),
+    ("/v1/chat/completions",
+     (("post", "OpenAI-Compatible Chat Completions API", "chat"),)),
+    ("/indexes", (("get", "List All Indexes", "list_indexes"),)),
+    ("/indexes/{index_name}/documents",
+     (("get", "List Documents in an Index", "list_documents_in_index"),
+      ("post", "Update documents in an Index", "update_documents_in_index"))),
+    ("/indexes/{index_name}/documents/delete",
+     (("post", "Delete documents in an Index", "delete_documents_in_index"),)),
+    ("/persist/{index_name}",
+     (("post", "Persist Index Data to Disk", "persist_index"),)),
+    ("/load/{index_name}",
+     (("post", "Load Index Data from Disk", "load_index"),)),
+    ("/retrieve",
+     (("post", "Retrieve Relevant Documents", "retrieve_index"),)),
+    ("/indexes/{index_name}",
+     (("delete", "Delete the Index", "delete_index"),)),
+)
+
+
+def kaito_openapi(paths=KAITO_OPENAPI_PATHS, head=KAITO_OPENAPI_HEAD):
+    """Le document, composé depuis l'en-tête et les chemins relevés."""
+    items = []
+    for path, operations in paths:
+        items.append('"%s":{%s}' % (path, ",".join(
+            '"%s":{"summary":"%s","operationId":"%s"}' % operation
+            for operation in operations)))
+    return head + ",".join(items) + "}}"
+
+
+KAITO_OPENAPI_BODY = kaito_openapi()
+
+# Composé depuis le tag v0.7.2 : « FastAPI() » sans titre — donc le titre par
+# défaut —, et pas encore de /retrieve. Faux négatif assumé.
+KAITO_PRE_080_OPENAPI_BODY = kaito_openapi(
+    head='{"openapi":"3.1.0","info":{"title":"FastAPI","version":"0.1.0"},'
+         '"paths":{',
+    paths=tuple(item for item in KAITO_OPENAPI_PATHS
+                if item[0] != "/retrieve"))
+
+# Composé : un document qui porte le titre sans les chemins du produit, le
+# document recopié sous une clé, réindenté, et écrit en OpenAPI 3.0.2 par un
+# FastAPI antérieur à 0.99.
+KAITO_TITLE_ONLY_OPENAPI_BODY = kaito_openapi(paths=tuple(
+    item for item in KAITO_OPENAPI_PATHS
+    if item[0] in ("/health", "/index", "/indexes")))
+KAITO_QUOTED_OPENAPI_BODY = '{"kaito":%s,"checked_at":0}' % KAITO_OPENAPI_BODY
+KAITO_REINDENTED_OPENAPI_BODY = json.dumps(
+    json.loads(KAITO_OPENAPI_BODY), indent=2)
+KAITO_OPENAPI_30_BODY = KAITO_OPENAPI_BODY.replace(
+    '"openapi":"3.1.0"', '"openapi":"3.0.2"', 1)
+
+# Composé : les /health du reste du monde — le générique en minuscule, le même
+# sans detail, un detail posé, une clé de plus, et la réponse recopiée sous une
+# clé par une supervision.
+KAITO_FOREIGN_HEALTH_BODIES = (
+    '{"status":"healthy"}',
+    '{"status":"healthy","detail":null}',
+    '{"status":"Healthy"}',
+    '{"status":"Healthy","detail":"degraded"}',
+    '{"status":"Healthy","detail":null,"version":"0.13.0"}',
+    '{"kaito":{"status":"Healthy","detail":null},"checked_at":0}',
+)
+KAITO_REINDENTED_HEALTH_BODY = json.dumps(
+    json.loads(KAITO_HEALTH_BODY), indent=2)
+
+# Composé depuis vector_store/qdrant_store.py : sur le magasin Qdrant,
+# hash_value vaut None quand LlamaDocument(...).hash échoue. Même enveloppe.
+KAITO_QDRANT_DOCUMENTS_BODY = KAITO_DOCUMENTS_BODY.replace(
+    '"hash_value":"e283fbfcf0fea2d3601aa8f671925f176197ff5b62fc4bc66d65dbfe'
+    '52609e1f"', '"hash_value":null', 1)
+KAITO_REINDENTED_DOCUMENTS_BODY = json.dumps(
+    json.loads(KAITO_DOCUMENTS_BODY), indent=2)
+
+# Composé : l'enveloppe aux clés triées par un intermédiaire — ce n'est plus
+# l'ordre de Document — et ce qu'un intermédiaire authentifiant rend.
+KAITO_SORTED_DOCUMENTS_BODY = json.dumps(
+    json.loads(KAITO_DOCUMENTS_BODY), sort_keys=True, separators=(",", ":"))
+KAITO_UNAUTHORIZED_BODY = '{"detail":"Unauthorized"}'
+
+
+def kaito_block():
+    doc = load(KAITO_TEMPLATE)
+    blocks = [b for b in (doc.get("http") or [])
+              if "{{BaseURL}}%s" % KAITO_INDEXES_ROUTE in (b.get("path") or [])]
+    assert blocks, (
+        "le template n'interroge pas /indexes — c'est pourtant la lecture qui "
+        "dit qu'un handler du produit a rendu l'inventaire à l'anonyme"
+    )
+    return blocks[0]
+
+
+def kaito_index_extractor():
+    extractors = [e for e in (kaito_block().get("extractors") or [])
+                  if e.get("internal")]
+    assert len(extractors) == 1, (
+        "exactement un extracteur interne : c'est lui qui désigne l'index dont "
+        "un document est lu"
+    )
+    return extractors[0]
+
+
+def kaito_extracted_indexes(indexes_body):
+    """
+    Ce que l'extracteur interne rend sur l'inventaire : le groupe 1 de chaque
+    correspondance. Sans valeur, la variable reste non résolue et la requête
+    de documents ne part pas.
+    """
+    extractor = kaito_index_extractor()
+    assert extractor.get("part") == "body_3"
+    found = []
+    for pattern in extractor.get("regex") or []:
+        found += [m.group(extractor.get("group", 0))
+                  for m in re.finditer(pattern, indexes_body)]
+    return found
+
+
+def kaito_matcher_hits(matcher, responses):
+    """
+    Un matcher dsl contre les réponses déjà reçues, expression par
+    expression, comme nuclei : une expression qui lit une réponse pas encore
+    reçue est fausse — sous `and`, le matcher l'est alors aussi ; sous `or`,
+    les autres expressions sont lues quand même. `!` devant un appel se lit
+    `not`, comme dans mcpo_dsl_hits.
+    """
+    verdicts = []
+    for expr in matcher.get("dsl") or []:
+        try:
+            verdicts.append(mcpo_dsl_hits({"dsl": [expr]}, responses))
+        except NameError:
+            verdicts.append(False)
+    assert verdicts, "matcher dsl sans expression"
+    if matcher.get("condition") == "and":
+        return all(verdicts)
+    return any(verdicts)
+
+
+def kaito_scan(health=(200, KAITO_HEALTH_BODY),
+               openapi=(200, KAITO_OPENAPI_BODY),
+               indexes=(200, KAITO_INDEXES_BODY),
+               documents=None):
+    """
+    Rejoue le bloc : les chemins dans l'ordre déclaré, l'extracteur interne
+    avant la requête qui en dépend, et les matchers relus après chaque
+    réponse. `documents` associe une route de documents à sa réponse ; un
+    index absent rend le 404 relevé. Rend (routes envoyées, noms des matchers
+    qui ont conclu, dans l'ordre où ils ont conclu).
+    """
+    if documents is None:
+        documents = {KAITO_DOCUMENTS_ROUTE % KAITO_INDEX:
+                     (200, KAITO_DOCUMENTS_BODY)}
+    scenario = {KAITO_HEALTH_ROUTE: health, KAITO_OPENAPI_ROUTE: openapi,
+                KAITO_INDEXES_ROUTE: indexes}
+    block = kaito_block()
+    matchers = block.get("matchers") or []
+    assert matchers and all(m.get("type") == "dsl" for m in matchers)
+    assert block.get("matchers-condition", "or") == "or"
+    sent, responses, fired = [], [], []
+    for target in block.get("path") or []:
+        route = target.replace("{{BaseURL}}", "")
+        if "{{index}}" in route:
+            values = kaito_extracted_indexes(responses[2][1])
+            if not values:
+                break
+            route = route.replace("{{index}}", values[0])
+            reply = documents.get(route, (404, KAITO_UNKNOWN_INDEX_BODY))
+        else:
+            assert route in scenario, (
+                f"le template interroge un chemin non prévu : {route}")
+            reply = scenario[route]
+        sent.append(route)
+        responses.append(reply)
+        fired += [m.get("name") for m in matchers
+                  if kaito_matcher_hits(m, responses)]
+    return sent, fired
+
+
+def kaito_fires(**scenario):
+    return kaito_scan(**scenario)[1]
+
+
+def test_kaito_fixtures_hold_what_the_replica_returned():
+    """
+    Les corps relevés doivent rendre ce que la réplique a servi, octet pour
+    octet — c'est ce qui autorise à composer les variantes qu'elle n'a pas
+    rendues.
+    """
+    assert len(KAITO_HEALTH_BODY.encode("utf-8")) == 34
+    assert len(KAITO_INDEXES_BODY.encode("utf-8")) == 22
+    assert len(KAITO_DOCUMENTS_BODY.encode("utf-8")) == 280
+    assert len(KAITO_EMPTY_DOCUMENTS_BODY.encode("utf-8")) == 42
+    assert len(KAITO_ROUTER_404_BODY.encode("utf-8")) == 22
+    assert json.loads(KAITO_HEALTH_BODY) == {"status": "Healthy",
+                                             "detail": None}, (
+        "HealthStatus(status=\"Healthy\"), detail à sa valeur par défaut")
+    assert json.loads(KAITO_INDEXES_BODY) == ["kb_docs", "my index"]
+
+    for body in (KAITO_DOCUMENTS_BODY, KAITO_FULL_DOCUMENTS_BODY):
+        listing = json.loads(body)
+        assert list(listing) == ["documents", "count", "total_items"], (
+            "l'ordre des champs de ListDocumentsResponse")
+        for document in listing["documents"]:
+            assert list(document) == ["doc_id", "text", "metadata",
+                                      "hash_value", "is_truncated"], (
+                "l'ordre des champs de Document")
+    short = json.loads(KAITO_DOCUMENTS_BODY)
+    assert short["count"] == 1 and short["total_items"] == 2
+    assert short["documents"][0]["text"] == "R", (
+        "max_text_length=1 : un caractère du texte, pas plus")
+    assert short["documents"][0]["is_truncated"] is True
+    assert json.loads(KAITO_EMPTY_DOCUMENTS_BODY) == {
+        "documents": [], "count": 0, "total_items": 0}
+
+    assert KAITO_OPENAPI_BODY.startswith(KAITO_OPENAPI_HEAD)
+    document = json.loads(KAITO_OPENAPI_BODY)
+    assert document["openapi"] == "3.1.0"
+    assert document["info"] == {"title": "KAITO RAG Engine",
+                                "version": "0.1.0"}
+    assert list(document["paths"]) == [
+        "/metrics", "/health", "/index", "/v1/chat/completions", "/indexes",
+        "/indexes/{index_name}/documents",
+        "/indexes/{index_name}/documents/delete", "/persist/{index_name}",
+        "/load/{index_name}", "/retrieve", "/indexes/{index_name}"]
+    assert {path for path, item in document["paths"].items()
+            if "get" in item} == {
+        "/metrics", "/health", "/indexes",
+        "/indexes/{index_name}/documents"}, "les seules routes GET du service"
+
+
+def test_kaito_reads_only_four_gets_and_never_writes():
+    doc = load(KAITO_TEMPLATE)
+    requested = []
+    for block in (doc.get("http") or []):
+        assert block.get("method", "GET") == "GET", (
+            "le template ne doit rien envoyer d'autre que des GET : POST "
+            "/index, la suppression de documents et DELETE /indexes/… "
+            "modifient le corpus de l'exploitant"
+        )
+        assert not block.get("raw"), "aucune requête brute"
+        assert not block.get("body"), "aucun corps"
+        assert not block.get("headers"), (
+            "aucun en-tête : c'est l'accès anonyme qui est constaté")
+        requested += [p.replace("{{BaseURL}}", "")
+                      for p in (block.get("path") or [])]
+
+    assert requested == [KAITO_HEALTH_ROUTE, KAITO_OPENAPI_ROUTE,
+                         KAITO_INDEXES_ROUTE,
+                         KAITO_DOCUMENTS_ROUTE % "{{index}}"], (
+        "quatre lectures, dans cet ordre : la requête de documents dépend de "
+        f"l'inventaire, qui la précède — {requested}")
+    assert requested[-1].endswith("?limit=1&max_text_length=1"), (
+        "un document au plus, un caractère de son texte : le matcher ne lit "
+        "que des noms de champs")
+
+    for forbidden, why in (
+        ("/index/", "POST /index ajoute des documents"),
+        ("/delete", "la suppression de documents"),
+        ("/persist", "POST /persist écrit sur disque"),
+        ("/load", "POST /load remplace un index"),
+        ("/retrieve", "POST /retrieve interroge le corpus"),
+        ("/chat/completions", "l'inférence se fait aux frais de "
+                              "l'exploitant"),
+        ("/metrics", "les métriques n'ajoutent rien au constat"),
+    ):
+        for route in requested:
+            assert forbidden not in route, f"{route} : {why}"
+
+    block = kaito_block()
+    assert block.get("req-condition") is True, (
+        "sans req-condition, body_2 à body_4 n'existent pas, et aucune "
+        "réponse ne conclut seule")
+    assert not block.get("stop-at-first-match"), (
+        "les branches sont écrites pour ne conclure qu'une fois ; arrêter la "
+        "marche à la première empêcherait de lire le document")
+
+    extractor = kaito_index_extractor()
+    assert extractor.get("type") == "regex" and extractor.get("group") == 1
+    assert extractor.get("name") == "index"
+    reported = [e for e in (block.get("extractors") or [])
+                if not e.get("internal")]
+    assert [(e.get("type"), e.get("part"), e.get("json")) for e in reported] == [
+        ("json", "body_4", [".total_items | numbers"])], (
+        "seule la taille de l'index est rapportée — jamais un texte, une "
+        "métadonnée ni un nom d'index")
+
+    meta = (doc.get("info") or {}).get("metadata") or {}
+    assert meta.get("vendor") == "kaito-project"
+    assert meta.get("product") == "kaito-ragengine"
+    assert meta.get("max-request") == 4
+    assert doc["info"]["severity"] == "high"
+
+
+def test_kaito_concludes_once_on_the_right_branch():
+    """
+    Trois états d'une instance ouverte, relevés sur la réplique : un index
+    lisible, aucun index au nom sûr, un index vidé. Chacun conclut une fois,
+    sous le nom qui dit ce qui a été lu.
+    """
+    documents_route = KAITO_DOCUMENTS_ROUTE % KAITO_INDEX
+    assert kaito_scan() == (
+        [KAITO_HEALTH_ROUTE, KAITO_OPENAPI_ROUTE, KAITO_INDEXES_ROUTE,
+         documents_route], ["ragengine-documents"]), (
+        "l'instance relevée : le corpus est lisible, constaté une fois, sur "
+        "la quatrième réponse")
+
+    for indexes, why in (
+        ((200, KAITO_EMPTY_INDEXES_BODY), "une instance neuve, sans index"),
+        ((200, '["my index"]'), "un seul index, dont le nom porte un blanc"),
+        ((200, '[".hidden","a/b","c?d"]'),
+         "des noms qu'un segment de chemin ne porte pas sans encodage"),
+    ):
+        assert kaito_scan(indexes=indexes) == (
+            [KAITO_HEALTH_ROUTE, KAITO_OPENAPI_ROUTE, KAITO_INDEXES_ROUTE],
+            ["ragengine-indexes"]), (
+            f"{why} : la quatrième requête ne part pas, et l'inventaire "
+            "conclut sur la troisième")
+
+    for reply, why in (
+        ((200, KAITO_EMPTY_DOCUMENTS_BODY), "un index vidé"),
+        ((404, KAITO_UNKNOWN_INDEX_BODY), "un index supprimé entre-temps"),
+        ((500, '{"detail":"boom"}'), "une erreur du magasin"),
+        ((401, KAITO_UNAUTHORIZED_BODY),
+         "un intermédiaire qui ne garde que les documents"),
+        ((200, KAITO_SORTED_DOCUMENTS_BODY),
+         "une enveloppe aux clés triées par un intermédiaire"),
+    ):
+        assert kaito_scan(documents={documents_route: reply}) == (
+            [KAITO_HEALTH_ROUTE, KAITO_OPENAPI_ROUTE, KAITO_INDEXES_ROUTE,
+             documents_route], ["ragengine-indexes"]), (
+            f"{why} : l'inventaire reste lisible, le corpus n'est pas prouvé")
+
+    for body, why in (
+        (KAITO_FULL_DOCUMENTS_BODY,
+         "un serveur qui ignorerait limit et max_text_length"),
+        (KAITO_QDRANT_DOCUMENTS_BODY, "hash_value à null, magasin Qdrant"),
+        (KAITO_REINDENTED_DOCUMENTS_BODY, "une enveloppe réindentée"),
+        (KAITO_DOCUMENTS_BODY + "\n", "un saut de ligne final"),
+    ):
+        assert kaito_fires(documents={documents_route: (200, body)}) == [
+            "ragengine-documents"], f"le template ne reconnaît pas {why}"
+
+    for health, openapi, why in (
+        ((200, KAITO_REINDENTED_HEALTH_BODY),
+         (200, KAITO_REINDENTED_OPENAPI_BODY), "les corps réindentés"),
+        ((200, KAITO_HEALTH_BODY), (200, KAITO_OPENAPI_30_BODY),
+         "un FastAPI qui écrit OpenAPI 3.0.2"),
+        ((503, KAITO_HEALTH_BODY), (200, KAITO_OPENAPI_BODY),
+         "un intermédiaire qui réécrit le statut — le statut n'est pas lu"),
+    ):
+        assert kaito_fires(health=health, openapi=openapi) == [
+            "ragengine-documents"], f"le template ne reconnaît pas {why}"
+
+
+def test_kaito_does_not_conclude_on_what_is_not_the_product():
+    for body in KAITO_FOREIGN_HEALTH_BODIES:
+        assert kaito_fires(health=(200, body)) == [], (
+            f"le template conclut sur un /health qui n'est pas celui de "
+            f"KAITO — {body}")
+    assert kaito_fires(health=(404, KAITO_ROUTER_404_BODY)) == []
+
+    for openapi, why in (
+        ((200, KAITO_PRE_080_OPENAPI_BODY),
+         "v0.7.2, sans titre — faux négatif assumé"),
+        ((200, KAITO_TITLE_ONLY_OPENAPI_BODY),
+         "un document qui porte le titre sans les chemins du produit"),
+        ((200, KAITO_QUOTED_OPENAPI_BODY),
+         "le document recopié sous une clé par une supervision"),
+        ((404, KAITO_ROUTER_404_BODY),
+         "un /openapi.json coupé — faux négatif assumé"),
+        ((401, KAITO_UNAUTHORIZED_BODY), "un document gardé"),
+        ((200, MEMOS_OPENAPI_BODY), "le document de MemOS"),
+        ((200, GRAPHITI_OPENAPI_BODY), "le document de Graphiti"),
+        ((200, TRUSS_OPENAPI_BODY), "le document de Truss"),
+    ):
+        assert kaito_fires(openapi=openapi) == [], (
+            f"le template conclut sur {why}")
+
+    for indexes, why in (
+        ((200, '{"indexes":["kb_docs"]}'), "un inventaire sous une clé"),
+        ((200, '["kb_docs",1]'), "un tableau qui n'est pas de chaînes"),
+        ((200, "<html><body>[]</body></html>"), "une page qui cite un tableau"),
+        ((401, KAITO_UNAUTHORIZED_BODY), "un inventaire gardé"),
+    ):
+        assert kaito_fires(indexes=indexes) == [], (
+            f"le template conclut sur {why}")
+
+    assert kaito_fires(health=(401, KAITO_UNAUTHORIZED_BODY),
+                       openapi=(401, KAITO_UNAUTHORIZED_BODY),
+                       indexes=(401, KAITO_UNAUTHORIZED_BODY)) == [], (
+        "une instance entièrement gardée")
+
+
+def test_kaito_extractor_names_one_index_safe_in_a_path():
+    for body, expected in (
+        (KAITO_INDEXES_BODY, ["kb_docs"]),
+        ('["my index","kb_docs"]', ["kb_docs"]),
+        ('[".hidden","rag-v2.1"]', ["rag-v2.1"]),
+        ('["a\\"b","x"]', ["x"]),
+        ('[ "first" , "second" ]', ["first"]),
+        (json.dumps(["kb_docs", "other"], indent=2), ["kb_docs"]),
+        (KAITO_EMPTY_INDEXES_BODY, []),
+        ('["my index","a/b","q?x","p#1","..",".x"]', []),
+        ('{"indexes":["kb_docs"]}', []),
+    ):
+        assert kaito_extracted_indexes(body) == expected, (body, expected)
+
+    # La branche d'inventaire lit le même motif, sans le groupe : quand
+    # l'extracteur ne désigne rien, elle conclut, et seulement alors.
+    indexes_matcher = [m for m in kaito_block().get("matchers") or []
+                       if m.get("name") == "ragengine-indexes"]
+    assert len(indexes_matcher) == 1
+    joined = " ".join(indexes_matcher[0].get("dsl") or [])
+    safe = kaito_index_extractor()["regex"][0].replace(
+        "([A-Za-z0-9_-][A-Za-z0-9._-]*)", "[A-Za-z0-9_-][A-Za-z0-9._-]*")
+    dsl_safe = json.dumps(safe)
+    assert joined.count("!regex(%s, body_3)" % dsl_safe) == 1, (
+        "la branche sans index lisible ne lit pas le motif de l'extracteur")
+    assert joined.count("&& regex(%s, body_3)" % dsl_safe) == 1, (
+        "la branche d'index lu ne lit pas le motif de l'extracteur")
+
+
+def test_kaito_matcher_reads_field_names_never_status_nor_text():
+    block = kaito_block()
+    matchers = block.get("matchers") or []
+    assert [(m.get("type"), m.get("name")) for m in matchers] == [
+        ("dsl", "ragengine-documents"), ("dsl", "ragengine-indexes")]
+    joined = " ".join(e for m in matchers for e in m.get("dsl") or [])
+    assert "status_code" not in joined, "jamais sur le statut HTTP"
+    for key in (r'\"Healthy\"', r'\"detail\"\\s*:\\s*null',
+                "KAITO RAG Engine", r'\"/persist/{index_name}\"',
+                r'\"/load/{index_name}\"',
+                r'\"/indexes/{index_name}/documents/delete\"',
+                r'\"hash_value\"', r'\"is_truncated\"', r'\"total_items\"'):
+        assert key in joined, f"le matcher perd {key}"
+    assert "(?i)" not in joined, (
+        "Healthy se lit avec sa majuscule : c'est elle qui sépare le corps de "
+        "KAITO des {\"status\":\"healthy\"} génériques")
+    assert matchers[0].get("condition") == "and"
+    assert matchers[1].get("condition", "or") == "or"
+    assert len(matchers[1].get("dsl") or []) == 2, (
+        "deux cas, deux expressions : aucun ne dépend de l'évaluation "
+        "paresseuse du moteur")
+
+
+def test_kaito_states_what_the_product_itself_documents():
+    info = load(KAITO_TEMPLATE)["info"]
+    description = re.sub(r"\s+", " ", info["description"])
+    for quote in (
+            'app = FastAPI( title="KAITO RAG Engine", )',
+            'return HealthStatus(status="Healthy")',
+            "detail: str | None = None",
+            "response_model=list[str]",
+            "return list(self.index_map)",
+            "class ListDocumentsResponse(BaseModel):",
+            "limit: int = Query( 10, ge=1, le=100, ...)",
+            "is_truncated = bool(max_text_length and len(text) > "
+            "max_text_length)",
+            'async def track_requests(request: Request, call_next):',
+            "return await call_next(request)",
+            'uvicorn.run(app, host="0.0.0.0", port=5000, loop="asyncio")',
+            'commands := []string{"/bin/sh", "-c", "python3 main.py"}',
+            "TargetPort: intstr.FromInt32(5000),",
+            "serviceType := corev1.ServiceTypeClusterIP",
+            "AnnotationEnableLB determines whether KAITO creates "
+            "LoadBalancer type service for testing."):
+        assert quote in description, (
+            f"ce qui fonde le constat est relevé à la source — {quote}")
+    for marker in ('{"status":"Healthy","detail":null}', "34 octets",
+                   "25707 octets", "280 octets", "42 octets", "v0.8.0",
+                   "v0.7.2", "kaito.sh/enablelb", "Depends(",
+                   "ni docs_url ni openapi_url"):
+        assert marker in description, (
+            f"ce qui décide de la forme du matcher — {marker}")
+    assert "Relevé sur une réplique" in description
+    assert "Limites." in description
+
+    impact = re.sub(r"\s+", " ", info["impact"])
+    for marker in ("POST /index", "/documents/delete",
+                   "DELETE /indexes/{index_name}", "/v1/chat/completions",
+                   "Aucune de ces routes n'est appelée"):
+        assert marker in impact, f"l'impact relevé dans le code — {marker}"
+
+    remediation = re.sub(r"\s+", " ", info["remediation"])
+    assert "Il n'y a pas de réglage d'authentification à poser" in remediation
+    for marker in ("ClusterIP", "kaito.sh/enablelb", "NetworkPolicy"):
+        assert marker in remediation, f"la remédiation perd {marker}"
+
+
+@pytest.mark.skipif(shutil.which("nuclei") is None, reason="nuclei absent")
+def test_kaito_matcher_compiles_and_fires_against_a_live_server():
+    """
+    `kaito_scan` rejoue la marche en Python : seul un scan contre un vrai
+    serveur dit que nuclei relit le matcher après chaque réponse sans
+    conclure deux fois, qu'il n'envoie pas la quatrième requête quand
+    l'extracteur ne désigne rien, que le lexer lit les motifs pareil — les
+    accolades de {index_name} comprises —, que le moteur n'émet que des GET
+    sans en-tête d'authentification, et qu'aucun autre template du pack ne
+    déclenche sur ce serveur.
+    """
+    documents_route = KAITO_DOCUMENTS_ROUTE % KAITO_INDEX
+
+    def scan(indexes=(200, KAITO_INDEXES_BODY),
+             documents=(200, KAITO_DOCUMENTS_BODY),
+             health=(200, KAITO_HEALTH_BODY),
+             templates=KAITO_TEMPLATE):
+        seen = []
+        replies = {KAITO_HEALTH_ROUTE: health,
+                   KAITO_OPENAPI_ROUTE: (200, KAITO_OPENAPI_BODY),
+                   KAITO_INDEXES_ROUTE: indexes,
+                   documents_route: documents}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                seen.append((self.command, self.path,
+                             self.headers.get("Cookie"),
+                             self.headers.get("Authorization")))
+                if self.command == "GET" and self.path in replies:
+                    self.reply(*replies[self.path])
+                else:
+                    self.reply(404, KAITO_ROUTER_404_BODY)
+
+            # Toute autre méthode est consignée : le template n'en émet pas.
+            do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = do_GET
+            do_OPTIONS = do_GET
+
+            def reply(self, code, body):
+                data = body.encode("utf-8")
+                self.send_response_only(code)
+                self.send_header("server", "uvicorn")
+                self.send_header("content-length", str(len(data)))
+                self.send_header("content-type", "application/json")
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            r = subprocess.run(
+                ["nuclei", "-t", templates,
+                 "-u", "http://127.0.0.1:%d" % server.server_port,
+                 "-duc", "-auth=false", "-jsonl", "-silent", "-omit-raw"],
+                capture_output=True, text=True, timeout=180,
+                stdin=subprocess.DEVNULL,
+            )
+        finally:
+            server.shutdown()
+        assert r.returncode == 0, r.stdout + r.stderr
+        lines = [json.loads(line) for line in r.stdout.splitlines()
+                 if line.strip()]
+        return seen, lines
+
+    every_get = [("GET", route, None, None)
+                 for route in (KAITO_HEALTH_ROUTE, KAITO_OPENAPI_ROUTE,
+                               KAITO_INDEXES_ROUTE, documents_route)]
+
+    seen, lines = scan()
+    assert sorted(seen) == sorted(every_get), (
+        f"quatre GET, sans cookie ni en-tête d'autorisation — {seen}")
+    assert [(item.get("template-id"), item.get("matcher-name"))
+            for item in lines] == [("kaito-ragengine-documents-exposed",
+                                    "ragengine-documents")], lines
+    assert lines[0].get("extracted-results") == ["2"], (
+        "total_items, et rien d'autre — le nom d'index reste interne")
+
+    for indexes in ((200, KAITO_EMPTY_INDEXES_BODY), (200, '["my index"]')):
+        seen, lines = scan(indexes=indexes)
+        assert sorted(seen) == sorted(every_get[:3]), (
+            f"sans index au nom sûr, la quatrième requête ne part pas — {seen}")
+        assert [item.get("matcher-name") for item in lines] == [
+            "ragengine-indexes"], (indexes, lines)
+
+    seen, lines = scan(documents=(200, KAITO_EMPTY_DOCUMENTS_BODY))
+    assert sorted(seen) == sorted(every_get)
+    assert [item.get("matcher-name") for item in lines] == [
+        "ragengine-indexes"], lines
+
+    seen, lines = scan(documents=(200, KAITO_REINDENTED_DOCUMENTS_BODY))
+    assert [item.get("matcher-name") for item in lines] == [
+        "ragengine-documents"], lines
+
+    for health in ('{"status":"healthy"}',
+                   '{"status":"healthy","detail":null}'):
+        _, lines = scan(health=(200, health))
+        assert lines == [], (health, lines)
+
+    # Le pack entier contre le même serveur : seul ce template conclut.
+    _, lines = scan(templates=TEMPLATES_DIR)
+    assert [item.get("template-id") for item in lines] == [
+        "kaito-ragengine-documents-exposed"], [
+        item.get("template-id") for item in lines]

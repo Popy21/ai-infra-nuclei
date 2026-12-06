@@ -1,0 +1,235 @@
+id: kaito-ragengine-documents-exposed
+
+info:
+  name: KAITO RAGEngine - Unauthenticated Index and Document Listing
+  author: popy21
+  severity: high
+  description: |
+    KAITO (kaito-project/kaito, « Kubernetes AI Toolchain Operator », 1 047
+    étoiles, en-têtes de fichiers sous licence Apache 2.0, dépôt non archivé,
+    v0.13.0 publiée le 2026-10-24) livre avec l'opérateur un service
+    d'indexation et de récupération RAG, presets/ragengine/. Le contrôleur le
+    lance par « commands := []string{"/bin/sh", "-c", "python3 main.py"} »,
+    et main.py fait « uvicorn.run(app, host="0.0.0.0", port=5000,
+    loop="asyncio") ».
+    Le service n'a pas d'authentification à activer. L'application est
+    construite par « app = FastAPI( title="KAITO RAG Engine", ) » ; main.py
+    ne contient aucun « Depends( », aucun schéma de sécurité ni aucune
+    lecture d'en-tête d'appelant, et son seul « @app.middleware("http") »,
+    « async def track_requests(request: Request, call_next): », ne fait que
+    compter des métriques Prometheus avant « return await
+    call_next(request) ». Les secrets de config.py — LLM_ACCESS_SECRET,
+    VECTOR_DB_ACCESS_SECRET, REMOTE_EMBEDDING_ACCESS_SECRET — sont ceux que
+    le service présente aux services qu'il appelle (« "Authorization":
+    f"Bearer {LLM_ACCESS_SECRET}" », « api_key=vector_db_access_secret »),
+    pas un contrôle des requêtes qu'il reçoit.
+    Les lectures. GET /health est « response_model=HealthStatus » et rend
+    « return HealthStatus(status="Healthy") », dont models.py déclare
+    « status: str » et « detail: str | None = None » : la majuscule de
+    Healthy et le detail à null séparent ce corps des {"status":"healthy"}
+    génériques. GET /indexes est « operation_id="list_indexes" » et
+    « response_model=list[str] », rendu par « return list(self.index_map) ».
+    GET /indexes/{index_name}/documents rend « class
+    ListDocumentsResponse(BaseModel): » — documents, count, total_items —,
+    chaque Document portant doc_id, text, metadata, hash_value et
+    is_truncated, dans cet ordre. Ses paramètres sont « limit: int = Query(
+    10, ge=1, le=100, ...) » et « max_text_length: int | None = Query( 1000,
+    ge=1, ...) », appliqués par « is_truncated = bool(max_text_length and
+    len(text) > max_text_length) » : le template demande limit=1 et
+    max_text_length=1, soit un document au plus et un caractère de son
+    texte. Les métadonnées ne sont pas tronquées.
+    Le document de schéma est servi : le constructeur ne passe ni docs_url
+    ni openapi_url. Il porte le titre « KAITO RAG Engine » et les chemins
+    /persist/{index_name}, /load/{index_name} et
+    /indexes/{index_name}/documents/delete, qu'aucune autre API ne déclare
+    ensemble. Le titre est posé depuis v0.8.0 et absent de v0.7.2 ;
+    ListDocumentsResponse, total_items compris, et l'ordre des champs de
+    Document sont les mêmes de v0.8.0 à v0.13.0 et sur main.
+    Relevé sur une réplique : main.py, models.py, config.py, embedding/,
+    vector_store/, vector_store_manager/, guardrails/, metrics/ et
+    inference/ amont intacts, branche main du 2026-12-06 (1fefb56), sous
+    Python 3.12.8, FastAPI 0.141.1, Starlette 1.10.0, pydantic 2.14.4,
+    uvicorn 0.34.2, llama-index-core 0.14.18 et faiss-cpu 1.15.0, avec le
+    magasin FAISS par défaut. Seul le paquet tiers
+    llama_index.embeddings.huggingface (torch, sentence-transformers) est
+    remplacé par un embedding déterministe, et un lanceur à part force
+    host="127.0.0.1" sans toucher main.py. Sans aucun en-tête, GET /health
+    rend 200, application/json, 34 octets, {"status":"Healthy","detail":null}
+    ; GET /indexes rend [] sur une instance neuve, puis
+    ["kb_docs","my index"] après deux POST /index sur la réplique ; GET
+    /openapi.json rend 200, 25707 octets, ouvert par
+    {"openapi":"3.1.0","info":{"title":"KAITO RAG Engine","version":"0.1.0"},"paths":{
+    ; GET /docs rend 200, text/html. GET
+    /indexes/kb_docs/documents?limit=1&max_text_length=1 rend 280 octets,
+    {"documents":[{"doc_id":…,"text":"R","metadata":{…},"hash_value":"e283…","is_truncated":true}],"count":1,"total_items":2}
+    ; un index vidé par ses suppressions rend
+    {"documents":[],"count":0,"total_items":0}, 42 octets, et un index
+    inconnu 404 {"detail":"No such index: 'missing' exists."}.
+    Publication. Le Service que génère le contrôleur porte « Port: 80, »
+    vers « TargetPort: intstr.FromInt32(5000), », en « serviceType :=
+    corev1.ServiceTypeClusterIP » par défaut, et en LoadBalancer quand la
+    ressource porte l'annotation kaito.sh/enablelb à "True" — « //
+    AnnotationEnableLB determines whether KAITO creates LoadBalancer type
+    service for testing. ». Le code du contrôleur relu (internal/rag,
+    internal/controller/ragengine) ne crée ni Ingress ni NetworkPolicy : une
+    instance joignable de l'extérieur l'est par ce LoadBalancer, par un
+    Ingress ou une passerelle posés par l'exploitant, ou par le port 5000
+    du pod.
+    Limites. Un intermédiaire qui coupe /openapi.json ou qui en change le
+    titre ne donne pas de constat, pas plus qu'une instance antérieure à
+    v0.8.0 — faux négatifs assumés. Le magasin Qdrant n'a pas été
+    répliqué : son _record_to_doc_dict rend les mêmes clés et passe par le
+    même ListDocumentsResponse, lu dans le code. L'index lu est le premier
+    de la liste dont le nom s'écrit en lettres, chiffres, point, tiret et
+    soulignement ; quand il n'y en a aucun, le document n'est pas demandé.
+  impact: |
+    Un appelant sans identité lit l'inventaire des index du service et, par
+    GET /indexes/{index_name}/documents, le corpus indexé lui-même : texte,
+    métadonnées et hash de chaque document, cent par page et sans limite de
+    longueur au-delà de ce que l'appelant demande dans max_text_length. Ce
+    corpus est ce que l'exploitant a choisi de rendre interrogeable par son
+    LLM — documentation interne, tickets, code.
+    Sur la même surface sans identité, main.py sert aussi POST /index, POST
+    /indexes/{index_name}/documents et POST
+    /indexes/{index_name}/documents/delete, qui ajoutent, réécrivent et
+    suppriment des documents — de quoi empoisonner les réponses que le RAG
+    fondera sur eux —, DELETE /indexes/{index_name}, POST
+    /persist/{index_name} et POST /load/{index_name}, POST /retrieve, et
+    POST /v1/chat/completions, qui fait travailler le LLM configuré aux frais
+    de l'exploitant quand LLM_INFERENCE_URL est posé (503 sinon). Aucune de
+    ces routes n'est appelée par ce template, qui ne fait que des GET et ne
+    lit qu'un caractère de texte.
+  remediation: |
+    Il n'y a pas de réglage d'authentification à poser sur ce service :
+    main.py n'en a aucun. Il se ferme par ce qui l'entoure.
+    Laisser le Service en ClusterIP — ne pas poser l'annotation
+    kaito.sh/enablelb, que le code décrit comme réservée aux tests, sur une
+    ressource RAGEngine de production — et ne publier ni ce Service ni le
+    port 5000 du pod par un Ingress ou une passerelle sans authentification.
+    Restreindre par une NetworkPolicy les pods autorisés à joindre le port
+    5000. Quand le service doit être atteint hors du cluster, le placer
+    derrière un proxy ou une passerelle qui authentifie toutes les routes,
+    pas seulement /v1/chat/completions : les routes d'écriture et de
+    suppression d'index sont servies par la même application.
+    Après une exposition, relire le contenu des index — des documents ont pu
+    être ajoutés ou réécrits par POST /index et POST
+    /indexes/{index_name}/documents — et traiter le corpus comme lu.
+    Vérifier enfin depuis l'extérieur que GET /indexes et GET /openapi.json
+    ne répondent plus.
+  reference:
+    - https://github.com/kaito-project/kaito
+    - https://github.com/kaito-project/kaito/blob/main/presets/ragengine/main.py
+    - https://github.com/kaito-project/kaito/blob/main/presets/ragengine/models.py
+    - https://github.com/kaito-project/kaito/blob/main/presets/ragengine/vector_store/base.py
+    - https://github.com/kaito-project/kaito/blob/main/presets/ragengine/config.py
+    - https://github.com/kaito-project/kaito/blob/main/internal/rag/manifests.go
+    - https://github.com/kaito-project/kaito/blob/main/internal/controller/ragengine/ragengine_controller.go
+    - https://github.com/kaito-project/kaito/blob/main/internal/controller/ragengine/preset_rag.go
+  metadata:
+    max-request: 4
+    vendor: kaito-project
+    product: kaito-ragengine
+  tags: ai,llm,rag,kaito,kubernetes,ragengine,exposure,unauth
+
+http:
+  # Quatre lectures au plus, toutes en GET, sans corps ni en-tête, dans cet
+  # ordre.
+  #
+  # GET /health et GET /openapi.json nomment l'application : le corps exact de
+  # HealthStatus(status="Healthy"), et le document que le constructeur publie
+  # sous le titre « KAITO RAG Engine ». GET /indexes dit qu'un handler du
+  # produit a rendu l'inventaire des index à un appelant sans identité.
+  #
+  # GET /indexes/{index}/documents ne part que si l'extracteur a désigné un
+  # index : sans valeur, la variable reste non résolue et le moteur n'envoie
+  # pas la requête. limit=1 et max_text_length=1 bornent la lecture à un
+  # document et à un caractère de son texte — le matcher ne lit que les noms
+  # de champs de l'enveloppe.
+  #
+  # En lecture seule, et strictement. Le même serveur sert POST /index, la
+  # réécriture et la suppression de documents, DELETE /indexes/{index_name},
+  # /persist, /load, /retrieve et /v1/chat/completions : aucune n'est appelée.
+  - method: GET
+    path:
+      - "{{BaseURL}}/health"
+      - "{{BaseURL}}/openapi.json"
+      - "{{BaseURL}}/indexes"
+      - "{{BaseURL}}/indexes/{{index}}/documents?limit=1&max_text_length=1"
+
+    # req-condition accumule body_N pour que la preuve porte sur toutes les
+    # réponses à la fois. Le matcher est relu après chaque réponse : une
+    # expression qui lit une réponse pas encore reçue est fausse, et les
+    # branches sont écrites pour qu'une seule conclue, une seule fois.
+    req-condition: true
+
+    matchers:
+      # Le corpus est lisible : la quatrième réponse est l'enveloppe de
+      # ListDocumentsResponse, avec un document.
+      - type: dsl
+        name: ragengine-documents
+        condition: and
+        dsl:
+          # Le corps de HealthStatus(status="Healthy"), ancré aux deux bouts
+          # du corps détouré : l'objet entier, Healthy avec sa majuscule, et
+          # detail à null — le handler ne le pose jamais sur un 200. Les \s*
+          # absorbent l'intermédiaire qui réindente. Aucune expression ne lit
+          # de statut HTTP.
+          - 'regex("^\\{\\s*\"status\"\\s*:\\s*\"Healthy\"\\s*,\\s*\"detail\"\\s*:\\s*null\\s*\\}$", trim_space(body_1))'
+
+          # L'enveloppe du document OpenAPI, ancrée au début du corps détouré :
+          # get_openapi() pose "openapi" puis "info". L'ancrage écarte une
+          # supervision qui recopierait le document sous une clé à elle.
+          - 'regex("^\\{\\s*\"openapi\"\\s*:\\s*\"3\\.[0-9]+\\.[0-9]+\"\\s*,\\s*\"info\"\\s*:\\s*\\{", trim_space(body_2))'
+
+          # Le titre du constructeur, guillemet fermant compris.
+          - 'regex("\"title\"\\s*:\\s*\"KAITO RAG Engine\"", body_2)'
+
+          # Trois chemins du produit, guillemets compris, donc comme clés de
+          # l'objet paths. Aucun n'est discriminant seul ; leur conjonction
+          # l'est, avec le titre.
+          - 'contains(body_2, "\"/persist/{index_name}\"") && contains(body_2, "\"/load/{index_name}\"") && contains(body_2, "\"/indexes/{index_name}/documents/delete\"")'
+
+          # L'inventaire : un tableau JSON de chaînes, ancré aux deux bouts,
+          # vide ou non — response_model=list[str].
+          - 'regex("^\\[\\s*(?:\"(?:[^\"\\\\]|\\\\.)*\"(?:\\s*,\\s*\"(?:[^\"\\\\]|\\\\.)*\")*)?\\s*\\]$", trim_space(body_3))'
+
+          # L'enveloppe de ListDocumentsResponse, ancrée aux deux bouts : le
+          # premier document ouvert sur doc_id, text et metadata, fermé sur
+          # hash_value et is_truncated — l'ordre des champs de Document —,
+          # puis count et total_items. Les métadonnées, un objet libre, ne
+          # sont pas lues ; le texte n'est pas capturé.
+          - 'regex("^\\{\\s*\"documents\"\\s*:\\s*\\[\\s*\\{\\s*\"doc_id\"\\s*:\\s*\"(?:[^\"\\\\]|\\\\.)*\"\\s*,\\s*\"text\"\\s*:\\s*\"(?:[^\"\\\\]|\\\\.)*\"\\s*,\\s*\"metadata\"\\s*:[\\s\\S]*\"hash_value\"\\s*:\\s*(?:null|\"[^\"\\\\]*\")\\s*,\\s*\"is_truncated\"\\s*:\\s*(?:true|false)\\s*\\}\\s*\\]\\s*,\\s*\"count\"\\s*:\\s*[0-9]+\\s*,\\s*\"total_items\"\\s*:\\s*[0-9]+\\s*\\}$", trim_space(body_4))'
+
+      # L'inventaire est lisible, le corpus n'est pas prouvé. Deux cas, chacun
+      # dans une expression à lui pour qu'aucun ne dépende de l'évaluation
+      # paresseuse du moteur : aucun index au nom lisible dans un chemin — la
+      # quatrième requête ne part pas, et la branche conclut sur la
+      # troisième —, ou un index lu dont la réponse n'est pas un document —
+      # index vidé, erreur du magasin, intermédiaire.
+      - type: dsl
+        name: ragengine-indexes
+        dsl:
+          - 'regex("^\\{\\s*\"status\"\\s*:\\s*\"Healthy\"\\s*,\\s*\"detail\"\\s*:\\s*null\\s*\\}$", trim_space(body_1)) && regex("^\\{\\s*\"openapi\"\\s*:\\s*\"3\\.[0-9]+\\.[0-9]+\"\\s*,\\s*\"info\"\\s*:\\s*\\{", trim_space(body_2)) && regex("\"title\"\\s*:\\s*\"KAITO RAG Engine\"", body_2) && contains(body_2, "\"/persist/{index_name}\"") && contains(body_2, "\"/load/{index_name}\"") && contains(body_2, "\"/indexes/{index_name}/documents/delete\"") && regex("^\\[\\s*(?:\"(?:[^\"\\\\]|\\\\.)*\"(?:\\s*,\\s*\"(?:[^\"\\\\]|\\\\.)*\")*)?\\s*\\]$", trim_space(body_3)) && !regex("^\\s*\\[\\s*(?:\"(?:[^\"\\\\]|\\\\.)*\"\\s*,\\s*)*?\"[A-Za-z0-9_-][A-Za-z0-9._-]*\"\\s*[,\\]]", body_3)'
+
+          - 'regex("^\\{\\s*\"status\"\\s*:\\s*\"Healthy\"\\s*,\\s*\"detail\"\\s*:\\s*null\\s*\\}$", trim_space(body_1)) && regex("^\\{\\s*\"openapi\"\\s*:\\s*\"3\\.[0-9]+\\.[0-9]+\"\\s*,\\s*\"info\"\\s*:\\s*\\{", trim_space(body_2)) && regex("\"title\"\\s*:\\s*\"KAITO RAG Engine\"", body_2) && contains(body_2, "\"/persist/{index_name}\"") && contains(body_2, "\"/load/{index_name}\"") && contains(body_2, "\"/indexes/{index_name}/documents/delete\"") && regex("^\\[\\s*(?:\"(?:[^\"\\\\]|\\\\.)*\"(?:\\s*,\\s*\"(?:[^\"\\\\]|\\\\.)*\")*)?\\s*\\]$", trim_space(body_3)) && regex("^\\s*\\[\\s*(?:\"(?:[^\"\\\\]|\\\\.)*\"\\s*,\\s*)*?\"[A-Za-z0-9_-][A-Za-z0-9._-]*\"\\s*[,\\]]", body_3) && !regex("^\\{\\s*\"documents\"\\s*:\\s*\\[\\s*\\{\\s*\"doc_id\"\\s*:\\s*\"(?:[^\"\\\\]|\\\\.)*\"\\s*,\\s*\"text\"\\s*:\\s*\"(?:[^\"\\\\]|\\\\.)*\"\\s*,\\s*\"metadata\"\\s*:[\\s\\S]*\"hash_value\"\\s*:\\s*(?:null|\"[^\"\\\\]*\")\\s*,\\s*\"is_truncated\"\\s*:\\s*(?:true|false)\\s*\\}\\s*\\]\\s*,\\s*\"count\"\\s*:\\s*[0-9]+\\s*,\\s*\"total_items\"\\s*:\\s*[0-9]+\\s*\\}$", trim_space(body_4))'
+
+    extractors:
+      # Le premier index de la liste dont le nom tient dans un segment de
+      # chemin sans encodage : lettres, chiffres, point, tiret, soulignement,
+      # sans commencer par un point. Le motif est ancré au début du tableau et
+      # enjambe, chaîne entière par chaîne entière, les noms qui précèdent :
+      # une seule valeur. Interne : le nom d'index n'est pas rapporté.
+      - type: regex
+        name: index
+        internal: true
+        part: body_3
+        group: 1
+        regex:
+          - '^\s*\[\s*(?:"(?:[^"\\]|\\.)*"\s*,\s*)*?"([A-Za-z0-9_-][A-Za-z0-9._-]*)"\s*[,\]]'
+
+      # Le nombre de documents de l'index lu — sa taille, jamais son contenu.
+      - type: json
+        name: total_items
+        part: body_4
+        json:
+          - '.total_items | numbers'
