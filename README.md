@@ -29,7 +29,7 @@ est ouvert.
 amont.
 
 <!-- couverture -->
-175 templates, 172 produits.
+176 templates, 173 produits.
 
 | Produit | Template | Sévérité |
 | --- | --- | --- |
@@ -201,6 +201,7 @@ amont.
 | vanna | [`vanna-flask-no-auth`](templates/exposure/vanna-flask-no-auth.yaml) | high |
 | verba | [`verba-health-exposed`](templates/exposure/verba-health-exposed.yaml) | medium |
 | vespa | [`vespa-config-server-exposed`](templates/exposure/vespa-config-server-exposed.yaml) | critical |
+| vibe-kanban | [`vibe-kanban-info-exposed`](templates/exposure/vibe-kanban-info-exposed.yaml) | critical |
 | vllm | [`vllm-unauthenticated-api`](templates/exposure/vllm-unauthenticated-api.yaml) | high |
 | voltagent | [`voltagent-agents-exposed`](templates/exposure/voltagent-agents-exposed.yaml) | high |
 | weaviate | [`weaviate-anonymous-access`](templates/exposure/weaviate-anonymous-access.yaml) | high |

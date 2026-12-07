@@ -1,0 +1,159 @@
+id: vibe-kanban-info-exposed
+
+info:
+  name: Vibe Kanban - Unauthenticated Local Server Exposed
+  author: popy21
+  severity: critical
+  description: |
+    Vibe Kanban (BloopAI/vibe-kanban, environ 28 900 étoiles, release v0.1.48
+    du 2026-12-05) est un tableau kanban qui lance des agents de code —
+    CLAUDE_CODE, CODEX, GEMINI, AMP, CURSOR_AGENT… — dans des workspaces de
+    la machine qui l'héberge. Le serveur local écoute sur
+    « std::env::var("HOST").unwrap_or_else(|_| "127.0.0.1".to_string()) »,
+    sur le port lu dans BACKEND_PORT puis PORT, sinon 0 : un port libre
+    choisi par le système. L'exposition commence quand HOST=0.0.0.0 est posé
+    pour un usage en réseau local ou en Docker.
+    Le serveur n'a pas d'authentification. crates/server/src/middleware/
+    origin.rs l'écrit : « The local server has no authentication of its own,
+    so these checks are what stops web pages from driving it ». Ces contrôles
+    visent le DNS rebinding, pas l'appelant : validate_host admet comme Host
+    « name == "localhost" || name.ends_with(".localhost") ||
+    name.parse::<IpAddr>().is_ok() », donc tout littéral IP ;
+    validate_origin laisse passer une requête sans Origin ; et
+    relay_request_guard ne vérifie de signature Ed25519 que sur les requêtes
+    relayées, qui portent x-vk-relayed: 1. routes/mod.rs monte tout le
+    routeur d'API par « .nest("/api", api_routes) », sans autre couche.
+    La lecture. config.rs lie « .route("/info", get(get_user_system_info)) »,
+    qui rend « ResponseJson(ApiResponse::success(user_system_info)) ».
+    ApiResponse (crates/utils/src/response.rs) sérialise success, data,
+    error_data et message dans cet ordre, sans skip_serializing_if : les
+    deux derniers valent null sur un succès. UserSystemInfo ne porte aucun
+    rename : version, config, machine_id, login_status, remote_auth_degraded,
+    les profils d'exécuteurs aplatis par « #[serde(flatten)] » sous
+    executors, environment — os_type, os_version, os_architecture, bitness
+    —, capabilities, shared_api_base, shared_relay_api_base,
+    preview_proxy_port. login_status est une énumération « #[serde(tag =
+    "status", rename_all = "lowercase")] » : {"status":"loggedout"} ou
+    {"status":"loggedin",…}. GET /api/health rend
+    {"success":true,"data":"OK","error_data":null,"message":null} : générique,
+    il n'est pas lu.
+    Relevé sur le binaire de la release v0.1.48 (asset
+    macos-arm64-vibe-kanban.zip du tag v0.1.48.1796459290), lancé avec
+    HOST=127.0.0.1, PORT fixé, un HOME vide et aucune sortie réseau hors
+    boucle locale. Sans aucun en-tête, GET /api/info rend 200,
+    application/json, 2 369 octets, ouvert par
+    {"success":true,"data":{"version":"0.1.48","config":{"config_version":"v8",
+    et fermé par "preview_proxy_port":38518},"error_data":null,"message":null}
+    ; machine_id y vaut npm_user_ suivi de seize chiffres hexadécimaux,
+    login_status {"status":"loggedout"}, environment
+    {"os_type":"Mac OS","os_version":"27.2.0","os_architecture":"arm64","bitness":"64-bit"}.
+    Le même GET avec « Host: » à un nom non admis rend 403 en text/plain,
+    « Vibe Kanban refused this request because its Host header (…) is not an
+    allowed host. » ; avec un Origin étranger, 403 à corps vide. Un chemin
+    inconnu, sous /api compris, rend 200 et l'index HTML de l'interface.
+    Limites. Le template vise le service par son adresse IP : un nom d'hôte
+    absent de VK_ALLOWED_HOSTS et différent de HOST est refusé par
+    validate_host, et l'instance ne remonte pas. Le port n'ayant pas de
+    valeur fixe, le template s'applique aux services HTTP déjà découverts.
+    v0.1.10 (2026-02-11) écrivait analytics_user_id au lieu de machine_id :
+    ces versions ne sont pas reconnues — faux négatif assumé.
+  impact: |
+    Un appelant sans identité lit par GET /api/info la configuration de
+    l'instance — config porte les clés github.pat et github.oauth_token, à
+    null sur l'instance relevée —, l'identifiant de machine, le système et
+    l'architecture de l'hôte, et les profils d'exécuteurs : sur la v0.1.48
+    relevée, CLAUDE_CODE avec "dangerously_skip_permissions":true, CODEX avec
+    "sandbox":"danger-full-access", GEMINI et QWEN_CODE avec "yolo":true.
+    Le même routeur, sans identifiant, monte workspaces (dont POST
+    /api/workspaces/start), execution_processes, sessions, terminal (GET
+    /api/terminal/ws, qui ouvre une session PTY dans le répertoire d'un
+    workspace), le websocket /api/ssh-session et filesystem : GET
+    /api/filesystem/directory?path=… liste le répertoire de l'hôte que
+    l'appelant désigne — constaté sur la réplique. C'est la surface qui fait
+    lancer des agents de code sans demande de permission sur la machine. Le
+    template ne fait qu'un GET de /api/info et n'appelle aucune de ces
+    routes.
+  remediation: |
+    Il n'y a pas de réglage d'authentification à poser : le serveur local
+    n'en a aucun. Laisser HOST à sa valeur par défaut, 127.0.0.1, et ne pas
+    poser HOST=0.0.0.0 — ni publier le port du conteneur — sur un réseau où
+    d'autres que l'utilisateur ont accès. VK_ALLOWED_HOSTS et
+    VK_ALLOWED_ORIGINS élargissent ce que les contrôles anti-rebinding
+    admettent, ils n'authentifient personne, et un littéral IP est toujours
+    admis comme Host.
+    Pour un accès depuis une autre machine, passer par un tunnel SSH vers la
+    boucle locale ou par un proxy qui authentifie toutes les routes, /api et
+    ses websockets compris, et filtrer le port au pare-feu. Le port de
+    prévisualisation (PREVIEW_PROXY_PORT) est ouvert sur le même HOST.
+    Après une exposition, révoquer tout jeton GitHub posé dans la
+    configuration, relire les workspaces et les processus d'exécution
+    présents, et traiter les dépôts des workspaces comme lus. Vérifier enfin
+    depuis l'extérieur que GET /api/info ne répond plus.
+  reference:
+    - https://github.com/BloopAI/vibe-kanban
+    - https://github.com/BloopAI/vibe-kanban/blob/main/crates/server/src/routes/config.rs
+    - https://github.com/BloopAI/vibe-kanban/blob/main/crates/server/src/routes/mod.rs
+    - https://github.com/BloopAI/vibe-kanban/blob/main/crates/server/src/middleware/origin.rs
+    - https://github.com/BloopAI/vibe-kanban/blob/main/crates/server/src/main.rs
+    - https://github.com/BloopAI/vibe-kanban/blob/main/crates/utils/src/response.rs
+    - https://github.com/BloopAI/vibe-kanban/blob/main/crates/api-types/src/oauth.rs
+    - https://github.com/BloopAI/vibe-kanban/blob/main/crates/server/src/routes/filesystem.rs
+  metadata:
+    max-request: 1
+    vendor: bloopai
+    product: vibe-kanban
+  tags: ai,llm,agent,coding-agent,vibe-kanban,exposure,unauth,misconfig
+
+http:
+  # Une lecture, en GET, sans corps ni en-tête : ni Origin, ni Cookie, ni
+  # x-vk-relayed. GET /api/info ne lance rien ; GET /api/health est
+  # générique et n'est pas lu.
+  #
+  # Rien d'autre n'est appelé : /api/workspaces/start, /api/terminal/ws,
+  # /api/ssh-session et /api/filesystem/directory sont ce que le constat
+  # signale, pas ce dont il a besoin.
+  - method: GET
+    path:
+      - "{{BaseURL}}/api/info"
+
+    matchers:
+      - type: dsl
+        name: api-info
+        condition: and
+        dsl:
+          # L'enveloppe d'ApiResponse::success, ancrée au début du corps
+          # détouré : success à true, puis data, un objet. L'ancrage écarte
+          # une page qui citerait le document et un tableau de supervision
+          # qui le recopierait sous une clé à lui.
+          - 'regex("^\\{\\s*\"success\"\\s*:\\s*true\\s*,\\s*\"data\"\\s*:\\s*\\{", trim_space(body))'
+
+          # machine_id suivi de login_status, dans l'ordre de UserSystemInfo,
+          # et l'étiquette de l'énumération : loggedout, ou loggedin quand un
+          # compte est lié. Une valeur de chaîne ne peut pas imiter ces clés :
+          # JSON y échappe le guillemet.
+          - 'regex("\"machine_id\"\\s*:\\s*\"(?:[^\"\\\\]|\\\\.)*\"\\s*,\\s*\"login_status\"\\s*:\\s*\\{\\s*\"status\"\\s*:\\s*\"logged(?:in|out)\"", body)'
+
+          # L'objet environment entier, ses quatre chaînes dans l'ordre de la
+          # structure : os_architecture n'y est jamais seul.
+          - 'regex("\"environment\"\\s*:\\s*\\{\\s*\"os_type\"\\s*:\\s*\"(?:[^\"\\\\]|\\\\.)*\"\\s*,\\s*\"os_version\"\\s*:\\s*\"(?:[^\"\\\\]|\\\\.)*\"\\s*,\\s*\"os_architecture\"\\s*:\\s*\"(?:[^\"\\\\]|\\\\.)*\"\\s*,\\s*\"bitness\"\\s*:\\s*\"(?:[^\"\\\\]|\\\\.)*\"\\s*\\}", body)'
+
+          # La fin de l'enveloppe, ancrée au bout du corps détouré : data se
+          # ferme, error_data et message valent null. Les \s* absorbent
+          # l'intermédiaire qui réindente.
+          - 'regex("\\}\\s*,\\s*\"error_data\"\\s*:\\s*null\\s*,\\s*\"message\"\\s*:\\s*null\\s*\\}$", trim_space(body))'
+
+    # Aucun matcher de statut : seul le corps dit ce qui est servi, et le
+    # serveur rend 200 sur tout chemin inconnu.
+
+    extractors:
+      # La version servie, et le système de l'hôte. machine_id n'est pas
+      # rapporté.
+      - type: json
+        name: version
+        json:
+          - '.data.version | strings'
+
+      - type: json
+        name: environment
+        json:
+          - '.data.environment | select(type == "object") | [.os_type, .os_version, .os_architecture] | map(strings) | join(" ")'

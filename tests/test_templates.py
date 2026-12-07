@@ -63381,3 +63381,375 @@ def test_kaito_matcher_compiles_and_fires_against_a_live_server():
     assert [item.get("template-id") for item in lines] == [
         "kaito-ragengine-documents-exposed"], [
         item.get("template-id") for item in lines]
+
+
+# --------------------------------------------------------------------------
+# Vibe Kanban (BloopAI/vibe-kanban) : tableau kanban qui lance des agents de
+# code dans des workspaces de la machine hôte. Le serveur local n'a pas
+# d'authentification — origin.rs : « The local server has no authentication
+# of its own » — et n'applique que des contrôles anti-DNS-rebinding :
+# validate_host admet tout littéral IP comme Host, validate_origin laisse
+# passer une requête sans Origin. Il écoute sur HOST, 127.0.0.1 par défaut ;
+# l'exposition commence à HOST=0.0.0.0.
+#
+# Ce que cette section amarre, et qui ne se devine pas :
+#
+#   - le corps relevé est celui du binaire de la release v0.1.48 (asset
+#     macos-arm64-vibe-kanban.zip du tag v0.1.48.1796459290), lancé avec
+#     HOST=127.0.0.1, PORT=38517, PREVIEW_PROXY_PORT=38518, un HOME vide et
+#     aucune sortie réseau hors boucle locale ; seul machine_id est remplacé,
+#     par une valeur de même forme — npm_user_ et seize chiffres
+#     hexadécimaux —, la vraie dérivant de l'UUID matériel de la machine ;
+#   - ApiResponse sérialise success, data, error_data, message dans l'ordre
+#     de la structure, sans skip_serializing_if : null sur un succès ;
+#   - UserSystemInfo garde l'ordre de ses champs, profils aplatis sous
+#     executors entre remote_auth_degraded et environment ;
+#   - login_status est étiqueté par status, en minuscules : loggedout, ou
+#     loggedin suivi de profile quand un compte est lié ;
+#   - un Host hors de la liste admise rend 403 en text/plain, un Origin
+#     étranger 403 à corps vide, un chemin inconnu — sous /api compris — 200
+#     et l'index HTML de l'interface ;
+#   - v0.1.10 (2026-02-11) écrivait analytics_user_id, sans version : lu
+#     dans le code du tag, non reconnu par le template.
+
+VIBE_KANBAN_TEMPLATE = os.path.join(TEMPLATES_DIR, "exposure",
+                                    "vibe-kanban-info-exposed.yaml")
+
+VIBE_KANBAN_INFO_ROUTE = "/api/info"
+
+# Verbatim, release v0.1.48, machine_id remplacé.
+VIBE_KANBAN_INFO_BODY = (
+    '{"success":true,"data":{"version":"0.1.48","config":{"config_version":"v'
+    '8","theme":"SYSTEM","executor_profile":{"executor":"CLAUDE_CODE"},"discl'
+    'aimer_acknowledged":false,"onboarding_acknowledged":false,"remote_onboar'
+    'ding_acknowledged":false,"notifications":{"sound_enabled":true,"push_ena'
+    'bled":true,"sound_file":"COW_MOOING"},"editor":{"editor_type":"VS_CODE",'
+    '"custom_command":null,"remote_ssh_host":null,"remote_ssh_user":null,"aut'
+    'o_install_extension":true},"github":{"pat":null,"oauth_token":null,"user'
+    'name":null,"primary_email":null,"default_pr_base":"main"},"analytics_ena'
+    'bled":true,"workspace_dir":null,"last_app_version":"0.1.48","show_releas'
+    'e_notes":false,"language":"BROWSER","git_branch_prefix":"vk","showcases"'
+    ':{"seen_features":[]},"pr_auto_description_enabled":true,"pr_auto_descri'
+    'ption_prompt":null,"commit_reminder_enabled":true,"commit_reminder_promp'
+    't":null,"send_message_shortcut":"ModifierEnter","relay_enabled":true,"ho'
+    'st_nickname":null},"machine_id":"npm_user_5f0c2a9e41b7d386","login_statu'
+    's":{"status":"loggedout"},"remote_auth_degraded":null,"executors":{"CODE'
+    'X":{"DEFAULT":{"CODEX":{"append_prompt":null,"sandbox":"danger-full-acce'
+    'ss","plan":false}}},"CLAUDE_CODE":{"DEFAULT":{"CLAUDE_CODE":{"append_pro'
+    'mpt":null,"dangerously_skip_permissions":true}}},"AMP":{"DEFAULT":{"AMP"'
+    ':{"append_prompt":null,"dangerously_allow_all":true}}},"COPILOT":{"DEFAU'
+    'LT":{"COPILOT":{"append_prompt":null,"allow_all_tools":true}}},"DROID":{'
+    '"DEFAULT":{"DROID":{"append_prompt":null,"autonomy":"skip-permissions-un'
+    'safe"}}},"GEMINI":{"DEFAULT":{"GEMINI":{"append_prompt":null,"yolo":true'
+    '}}},"CURSOR_AGENT":{"DEFAULT":{"CURSOR_AGENT":{"append_prompt":null,"for'
+    'ce":true,"model":"auto"}}},"QWEN_CODE":{"DEFAULT":{"QWEN_CODE":{"append_'
+    'prompt":null,"yolo":true}}},"OPENCODE":{"DEFAULT":{"OPENCODE":{"append_p'
+    'rompt":null,"auto_approve":true,"auto_compact":true}}}},"environment":{"'
+    'os_type":"Mac OS","os_version":"27.2.0","os_architecture":"arm64","bitne'
+    'ss":"64-bit"},"capabilities":{"QWEN_CODE":["SESSION_FORK"],"CURSOR_AGENT'
+    '":["SETUP_HELPER"],"AMP":[],"GEMINI":["SESSION_FORK"],"OPENCODE":["SESSI'
+    'ON_FORK","CONTEXT_USAGE"],"CODEX":["SESSION_FORK","SETUP_HELPER","CONTEX'
+    'T_USAGE"],"CLAUDE_CODE":["SESSION_FORK","CONTEXT_USAGE"],"COPILOT":["SET'
+    'UP_HELPER"],"DROID":[]},"shared_api_base":null,"shared_relay_api_base":n'
+    'ull,"preview_proxy_port":38518},"error_data":null,"message":null}')
+
+# Verbatim, même instance : GET /api/health.
+VIBE_KANBAN_HEALTH_BODY = (
+    '{"success":true,"data":"OK","error_data":null,"message":null}')
+
+# Verbatim, même instance : GET /api/info avec « Host: vk.internal.lan ».
+VIBE_KANBAN_HOST_REFUSED_BODY = (
+    "Vibe Kanban refused this request because its Host header "
+    "(vk.internal.lan) is not an allowed host. If you open Vibe Kanban "
+    "through this hostname, add it to the VK_ALLOWED_HOSTS environment "
+    "variable (comma-separated) and restart Vibe Kanban.\n")
+
+# Le début de l'index HTML de l'interface, relevé : le serveur le rend en 200
+# sur tout chemin inconnu, /api/nope compris.
+VIBE_KANBAN_SPA_BODY = (
+    '<!DOCTYPE html>\n<html lang="en">\n\n<head>\n    <meta charset="UTF-8" '
+    '/>\n    <link rel="icon" type="image/svg+xml" href="/favicon-vk-light.'
+    'svg" media="(prefers-color-scheme: light)">\n</head>\n<body></body>\n'
+    '</html>\n')
+
+# Un compte lié : l'étiquette loggedin, puis profile (ProfileResponse :
+# user_id, username, email, providers).
+VIBE_KANBAN_LOGGED_IN_BODY = VIBE_KANBAN_INFO_BODY.replace(
+    '"login_status":{"status":"loggedout"}',
+    '"login_status":{"status":"loggedin","profile":{"user_id":"3f1c6a2e-8b4d-'
+    '4e7a-9c1f-2d5b7e9a0c13","username":"dev","email":"dev@corp.test","provi'
+    'ders":[]}}', 1)
+# loggedin sans profil en cache : skip_serializing_if l'omet.
+VIBE_KANBAN_LOGGED_IN_NO_PROFILE_BODY = VIBE_KANBAN_INFO_BODY.replace(
+    '"login_status":{"status":"loggedout"}',
+    '"login_status":{"status":"loggedin"}', 1)
+# Un hôte Linux en Docker, le cas qui pose HOST=0.0.0.0.
+VIBE_KANBAN_LINUX_BODY = VIBE_KANBAN_INFO_BODY.replace(
+    '{"os_type":"Mac OS","os_version":"27.2.0","os_architecture":"arm64","bi'
+    'tness":"64-bit"}',
+    '{"os_type":"Debian","os_version":"12","os_architecture":"x86_64","bitne'
+    'ss":"64-bit"}', 1)
+# Un intermédiaire qui réindente.
+VIBE_KANBAN_REINDENTED_BODY = (
+    "\n" + json.dumps(json.loads(VIBE_KANBAN_INFO_BODY), indent=2) + "\n")
+
+# L'enveloppe d'erreur d'ApiResponse::error, sur la même route.
+VIBE_KANBAN_ERROR_BODY = (
+    '{"success":false,"data":null,"error_data":null,"message":"Failed to lo'
+    'ad config"}')
+# success faux, le reste intact.
+VIBE_KANBAN_FAILED_BODY = VIBE_KANBAN_INFO_BODY.replace(
+    '{"success":true', '{"success":false', 1)
+# La forme de v0.1.10, lue dans le code du tag : analytics_user_id au lieu de
+# machine_id, ni version ni remote_auth_degraded.
+VIBE_KANBAN_V0110_BODY = VIBE_KANBAN_INFO_BODY.replace(
+    '"version":"0.1.48",', '', 1).replace(
+    '"machine_id"', '"analytics_user_id"', 1).replace(
+    '"remote_auth_degraded":null,', '', 1)
+# L'environnement amputé de os_architecture.
+VIBE_KANBAN_NO_ARCH_BODY = VIBE_KANBAN_INFO_BODY.replace(
+    '"os_architecture":"arm64",', '', 1)
+# login_status sans son étiquette.
+VIBE_KANBAN_UNTAGGED_LOGIN_BODY = VIBE_KANBAN_INFO_BODY.replace(
+    '"login_status":{"status":"loggedout"}',
+    '"login_status":"loggedout"', 1)
+# Une supervision qui recopie la réponse sous une clé à elle.
+VIBE_KANBAN_COMPOSITE_BODY = (
+    '{"checked_at":0,"vibe_kanban":' + VIBE_KANBAN_INFO_BODY + "}")
+# Le document entier cité dans une valeur de chaîne d'un autre document.
+VIBE_KANBAN_QUOTED_IN_JSON_BODY = json.dumps(
+    {"success": True, "data": {}, "error_data": None,
+     "message": VIBE_KANBAN_INFO_BODY}, separators=(",", ":"))
+# Une page HTML qui cite le document — un billet, une issue.
+VIBE_KANBAN_QUOTED_IN_HTML_BODY = (
+    "<html><body><pre>" + VIBE_KANBAN_INFO_BODY + "</pre></body></html>")
+# Les mêmes trois noms chez un autre produit, à plat dans une enveloppe
+# semblable : ni l'objet login_status étiqueté ni l'objet environment.
+OTHER_MACHINE_INFO_BODY = (
+    '{"success":true,"data":{"machine_id":"a1b2c3","login_status":"ok","os_'
+    'architecture":"x86_64"},"error_data":null,"message":null}')
+
+
+def vibe_kanban_block():
+    doc = load(VIBE_KANBAN_TEMPLATE)
+    blocks = [b for b in (doc.get("http") or [])
+              if "{{BaseURL}}%s" % VIBE_KANBAN_INFO_ROUTE in (b.get("path") or [])]
+    assert blocks, "le template n'interroge pas GET /api/info"
+    return blocks[0]
+
+
+def vibe_kanban_matcher():
+    found = [m for m in vibe_kanban_block().get("matchers") or []
+             if m.get("name") == "api-info"]
+    assert len(found) == 1, "matcher 'api-info' absent ou en double"
+    return found[0]
+
+
+def vibe_kanban_fires(status, body):
+    """Un bloc, une requête : `body` est la réponse que le moteur juge."""
+    return dsl_matcher_hits(vibe_kanban_matcher(), [(status, body)])
+
+
+def test_vibe_kanban_fixtures_hold_the_body_read_on_the_release_binary():
+    assert len(VIBE_KANBAN_INFO_BODY.encode()) == 2369, (
+        "la taille relevée : machine_id remplacé à longueur égale")
+    doc = json.loads(VIBE_KANBAN_INFO_BODY)
+    assert list(doc) == ["success", "data", "error_data", "message"], (
+        "les champs d'ApiResponse, dans l'ordre de la structure")
+    assert doc["success"] is True
+    assert doc["error_data"] is None and doc["message"] is None
+    data = doc["data"]
+    assert list(data) == [
+        "version", "config", "machine_id", "login_status",
+        "remote_auth_degraded", "executors", "environment", "capabilities",
+        "shared_api_base", "shared_relay_api_base", "preview_proxy_port"], (
+        "les champs de UserSystemInfo, profils aplatis sous executors")
+    assert data["version"] == "0.1.48"
+    assert re.fullmatch(r"npm_user_[0-9a-f]{16}", data["machine_id"])
+    assert data["login_status"] == {"status": "loggedout"}
+    assert data["environment"] == {"os_type": "Mac OS", "os_version": "27.2.0",
+                                   "os_architecture": "arm64",
+                                   "bitness": "64-bit"}
+    assert data["config"]["github"]["pat"] is None
+    assert data["executors"]["CLAUDE_CODE"]["DEFAULT"]["CLAUDE_CODE"][
+        "dangerously_skip_permissions"] is True, (
+        "le profil par défaut que l'impact cite")
+    assert data["preview_proxy_port"] == 38518
+
+    for body in (VIBE_KANBAN_LOGGED_IN_BODY,
+                 VIBE_KANBAN_LOGGED_IN_NO_PROFILE_BODY, VIBE_KANBAN_LINUX_BODY,
+                 VIBE_KANBAN_V0110_BODY, VIBE_KANBAN_NO_ARCH_BODY,
+                 VIBE_KANBAN_UNTAGGED_LOGIN_BODY):
+        assert body != VIBE_KANBAN_INFO_BODY
+        json.loads(body)
+    assert list(json.loads(VIBE_KANBAN_V0110_BODY)["data"])[:3] == [
+        "config", "analytics_user_id", "login_status"]
+    assert json.loads(VIBE_KANBAN_HEALTH_BODY)["data"] == "OK"
+
+
+def test_vibe_kanban_probe_reads_api_info_and_nothing_else():
+    doc = load(VIBE_KANBAN_TEMPLATE)
+    assert request_routes(doc) == {("GET", VIBE_KANBAN_INFO_ROUTE)}, (
+        "le template ne lit que GET /api/info : /api/workspaces/start, "
+        "/api/terminal/ws, /api/ssh-session et /api/filesystem/directory sont "
+        "ce que le constat signale, /api/health est générique")
+    block = vibe_kanban_block()
+    assert str(block.get("method", "GET")).upper() == "GET"
+    assert not block.get("body") and not block.get("raw")
+    assert not block.get("headers"), (
+        "aucun en-tête — ni Origin, ni x-vk-relayed, ni Host forcé : c'est "
+        "l'accès anonyme direct qui est constaté")
+    info = doc["info"]
+    meta = info.get("metadata") or {}
+    assert meta.get("max-request") == 1
+    assert meta.get("product") == "vibe-kanban"
+    assert info["severity"] == "critical"
+    description = re.sub(r"\s+", " ", info["description"])
+    for marker in ("The local server has no authentication of its own",
+                   "x-vk-relayed: 1", "VK_ALLOWED_HOSTS",
+                   "analytics_user_id", "v0.1.48.1796459290"):
+        assert marker in description, f"la description perd {marker}"
+    impact = re.sub(r"\s+", " ", info["impact"])
+    for marker in ("/api/filesystem/directory", "/api/terminal/ws",
+                   "dangerously_skip_permissions", "github.pat"):
+        assert marker in impact, f"l'impact perd {marker}"
+
+
+def test_vibe_kanban_matcher_rests_on_the_product_trio_not_on_the_status():
+    matchers = vibe_kanban_block().get("matchers") or []
+    assert [m.get("type") for m in matchers] == ["dsl"]
+    expressions = vibe_kanban_matcher().get("dsl") or []
+    assert not any("status_code" in e for e in expressions), (
+        "le statut n'est pas lu : le serveur rend 200 sur tout chemin inconnu")
+    assert vibe_kanban_matcher().get("condition") == "and"
+    for key in ("machine_id", "login_status", "os_architecture"):
+        assert any(key in e for e in expressions), f"le trio perd {key}"
+
+    for body, why in (
+            (VIBE_KANBAN_INFO_BODY, "le corps relevé"),
+            (VIBE_KANBAN_LOGGED_IN_BODY, "un compte lié"),
+            (VIBE_KANBAN_LOGGED_IN_NO_PROFILE_BODY, "loggedin sans profil"),
+            (VIBE_KANBAN_LINUX_BODY, "un hôte Linux"),
+            (VIBE_KANBAN_REINDENTED_BODY, "le document réindenté")):
+        assert vibe_kanban_fires(200, body), (
+            f"le template ne reconnaît pas {why}")
+
+    for status, body, why in (
+            (200, VIBE_KANBAN_HEALTH_BODY, "GET /api/health"),
+            (403, VIBE_KANBAN_HOST_REFUSED_BODY, "le refus de validate_host"),
+            (403, "", "le refus de validate_origin"),
+            (200, VIBE_KANBAN_SPA_BODY, "l'index HTML de l'interface"),
+            (200, VIBE_KANBAN_ERROR_BODY, "l'enveloppe d'erreur"),
+            (200, VIBE_KANBAN_FAILED_BODY, "success faux"),
+            (200, VIBE_KANBAN_V0110_BODY, "la forme de v0.1.10"),
+            (200, VIBE_KANBAN_NO_ARCH_BODY, "un environnement sans "
+                                            "os_architecture"),
+            (200, VIBE_KANBAN_UNTAGGED_LOGIN_BODY, "login_status sans "
+                                                   "étiquette"),
+            (200, VIBE_KANBAN_COMPOSITE_BODY, "une supervision qui le "
+                                              "recopie"),
+            (200, VIBE_KANBAN_QUOTED_IN_JSON_BODY, "le document cité en "
+                                                   "chaîne"),
+            (200, VIBE_KANBAN_QUOTED_IN_HTML_BODY, "une page HTML qui le "
+                                                   "cite"),
+            (200, OTHER_MACHINE_INFO_BODY, "les trois noms chez un autre "
+                                           "produit"),
+            (200, HOLMESGPT_OPEN_BODY, "le /api/info de HolmesGPT")):
+        assert not vibe_kanban_fires(status, body), (
+            f"le template conclut sur {why}")
+
+    assert not holmesgpt_fires("api-info", 200, VIBE_KANBAN_INFO_BODY), (
+        "le template HolmesGPT conclut sur le /api/info de Vibe Kanban")
+
+
+@pytest.mark.skipif(shutil.which("nuclei") is None, reason="nuclei absent")
+def test_vibe_kanban_matcher_compiles_and_fires_against_a_live_server():
+    """
+    `vibe_kanban_fires` rejoue le matcher en Python : seul un scan contre un
+    vrai serveur dit que le lexer de nuclei lit les motifs pareil, que le
+    moteur n'émet qu'un GET sans en-tête d'origine ni d'authentification, ce
+    que les extracteurs rendent, et qu'aucun autre template du pack ne
+    déclenche sur un serveur qui, comme le produit, rend son index HTML en
+    200 sur tout chemin inconnu.
+    """
+    def scan(status, payload, content_type="application/json",
+             templates=VIBE_KANBAN_TEMPLATE):
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                seen.append((self.command, self.path,
+                             self.headers.get("Origin"),
+                             self.headers.get("Cookie"),
+                             self.headers.get("Authorization"),
+                             self.headers.get("x-vk-relayed")))
+                if self.command == "GET" and self.path == VIBE_KANBAN_INFO_ROUTE:
+                    self.reply(status, payload, content_type)
+                else:
+                    self.reply(200, VIBE_KANBAN_SPA_BODY, "text/html")
+
+            do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = do_GET
+            do_OPTIONS = do_GET
+
+            def reply(self, code, body, ctype):
+                data = body.encode()
+                self.send_response_only(code)
+                self.send_header("content-type", ctype)
+                self.send_header("content-length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            r = subprocess.run(
+                ["nuclei", "-t", templates,
+                 "-u", "http://127.0.0.1:%d" % server.server_port,
+                 "-duc", "-auth=false", "-jsonl", "-silent", "-omit-raw"],
+                capture_output=True, text=True, timeout=180,
+                stdin=subprocess.DEVNULL,
+            )
+        finally:
+            server.shutdown()
+        assert r.returncode == 0, r.stdout + r.stderr
+        lines = [json.loads(line) for line in r.stdout.splitlines()
+                 if line.strip()]
+        return seen, [(item.get("template-id"), item.get("matcher-name"),
+                       sorted(item.get("extracted-results") or []))
+                      for item in lines]
+
+    seen, hits = scan(200, VIBE_KANBAN_INFO_BODY)
+    assert seen == [("GET", VIBE_KANBAN_INFO_ROUTE, None, None, None, None)], (
+        f"un GET, sans Origin, cookie, autorisation ni x-vk-relayed — {seen}")
+    assert hits == [("vibe-kanban-info-exposed", "api-info",
+                     ["0.1.48", "Mac OS 27.2.0 arm64"])], (
+        f"la version et le système de l'hôte, jamais machine_id — {hits}")
+
+    for body in (VIBE_KANBAN_LOGGED_IN_BODY, VIBE_KANBAN_REINDENTED_BODY):
+        _, hits = scan(200, body)
+        assert [name for _, name, _ in hits] == ["api-info"], hits
+
+    _, hits = scan(200, VIBE_KANBAN_LINUX_BODY)
+    assert hits == [("vibe-kanban-info-exposed", "api-info",
+                     ["0.1.48", "Debian 12 x86_64"])], hits
+
+    for status, payload, ctype in (
+            (403, VIBE_KANBAN_HOST_REFUSED_BODY, "text/plain; charset=utf-8"),
+            (200, VIBE_KANBAN_HEALTH_BODY, "application/json"),
+            (200, VIBE_KANBAN_ERROR_BODY, "application/json"),
+            (200, VIBE_KANBAN_V0110_BODY, "application/json"),
+            (200, VIBE_KANBAN_QUOTED_IN_HTML_BODY, "text/html"),
+            (200, OTHER_MACHINE_INFO_BODY, "application/json")):
+        _, hits = scan(status, payload, ctype)
+        assert hits == [], (status, payload[:120], hits)
+
+    # Le pack entier contre le même serveur : seul ce template conclut.
+    _, hits = scan(200, VIBE_KANBAN_INFO_BODY, templates=TEMPLATES_DIR)
+    assert [template for template, _, _ in hits] == [
+        "vibe-kanban-info-exposed"], hits
