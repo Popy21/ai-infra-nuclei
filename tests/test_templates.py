@@ -63753,3 +63753,361 @@ def test_vibe_kanban_matcher_compiles_and_fires_against_a_live_server():
     _, hits = scan(200, VIBE_KANBAN_INFO_BODY, templates=TEMPLATES_DIR)
     assert [template for template, _, _ in hits] == [
         "vibe-kanban-info-exposed"], hits
+
+
+# --------------------------------------------------------------------------
+# Immich machine learning (immich-app/immich, dossier machine-learning/) : le
+# microservice d'inférence que le serveur Immich interroge par POST /predict,
+# et que la documentation propose de déporter sur une autre machine en
+# publiant « 3003:3003 ». Le produit n'a pas d'authentification — la page
+# Remote machine learning : « the machine learning container has no security
+# measures whatsoever » — et écoute sur [::]:3003 sans aucun drapeau.
+#
+# Ce que cette section amarre, et qui ne se devine pas :
+#
+#   - les corps sont ceux d'une réplique : fichiers du tag v3.4.2 intacts
+#     (main.py, config.py, __main__.py, pipeline.py…), couche modèles
+#     bouchonnée, lancée par « python -m immich_ml » avec
+#     IMMICH_HOST=127.0.0.1 et IMMICH_PORT=38603 ;
+#   - GET / rend 23 octets, {"message":"Immich ML"}, compact : c'est
+#     orjson.dumps qui sérialise ;
+#   - GET /ping rend « pong » en text/plain, un chemin inconnu le 404 de
+#     FastAPI, /openapi.json un document au titre « FastAPI » : rien de cela
+#     ne nomme le produit ;
+#   - POST /predict sans champ rend 422 sur « entries » — relevé sur la
+#     réplique, jamais émis par le template ;
+#   - Open Notebook rend lui aussi un objet à une seule clé « message » sur
+#     sa racine : les deux templates ne répondent pas l'un pour l'autre.
+
+IMMICH_ML_TEMPLATE = os.path.join(TEMPLATES_DIR, "exposure",
+                                  "immich-machine-learning-exposed.yaml")
+
+IMMICH_ML_ROOT_ROUTE = "/"
+IMMICH_ML_PING_ROUTE = "/ping"
+IMMICH_ML_PREDICT_ROUTE = "/predict"
+IMMICH_ML_OPENAPI_ROUTE = "/openapi.json"
+
+# Verbatim, réplique v3.4.2 : GET /.
+IMMICH_ML_ROOT_BODY = '{"message":"Immich ML"}'
+# Verbatim, même instance : GET /ping.
+IMMICH_ML_PING_BODY = "pong"
+# Verbatim, même instance : GET /nope.
+IMMICH_ML_NOT_FOUND_BODY = '{"detail":"Not Found"}'
+# Verbatim, même instance : POST /, et GET /predict.
+IMMICH_ML_METHOD_NOT_ALLOWED_BODY = '{"detail":"Method Not Allowed"}'
+# Verbatim, même instance : POST /predict sans corps ni en-tête.
+IMMICH_ML_PREDICT_MISSING_BODY = (
+    '{"detail":[{"type":"missing","loc":["body","entries"],"msg":"Field requ'
+    'ired","input":null}]}')
+# Verbatim, même instance : GET /openapi.json.
+IMMICH_ML_OPENAPI_BODY = (
+    '{"openapi":"3.1.0","info":{"title":"FastAPI","version":"0.1.0"},"paths"'
+    ':{"/":{"get":{"summary":"Root","operationId":"root__get","responses":{"'
+    '200":{"description":"Successful Response","content":{"application/json"'
+    ':{"schema":{}}}}}}},"/ping":{"get":{"summary":"Ping","operationId":"pin'
+    'g_ping_get","responses":{"200":{"description":"Successful Response","co'
+    'ntent":{"application/json":{"schema":{}}}}}}},"/predict":{"post":{"summ'
+    'ary":"Predict","operationId":"predict_predict_post","requestBody":{"con'
+    'tent":{"multipart/form-data":{"schema":{"$ref":"#/components/schemas/Bo'
+    'dy_predict_predict_post"}}},"required":true},"responses":{"200":{"descr'
+    'iption":"Successful Response","content":{"application/json":{"schema":{'
+    '"title":"Response Predict Predict Post"}}}},"422":{"description":"Valid'
+    'ation Error","content":{"application/json":{"schema":{"$ref":"#/compone'
+    'nts/schemas/HTTPValidationError"}}}}}}}},"components":{"schemas":{"Body'
+    '_predict_predict_post":{"properties":{"image":{"anyOf":[{"type":"string'
+    '","contentMediaType":"application/octet-stream"},{"type":"null"}],"titl'
+    'e":"Image"},"text":{"anyOf":[{"type":"string"},{"type":"null"}],"title"'
+    ':"Text"},"entries":{"type":"string","title":"Entries"}},"type":"object"'
+    ',"required":["entries"],"title":"Body_predict_predict_post"},"HTTPValid'
+    'ationError":{"properties":{"detail":{"items":{"$ref":"#/components/sche'
+    'mas/ValidationError"},"type":"array","title":"Detail"}},"type":"object"'
+    ',"title":"HTTPValidationError"},"ValidationError":{"properties":{"loc":'
+    '{"items":{"anyOf":[{"type":"string"},{"type":"integer"}]},"type":"array'
+    '","title":"Location"},"msg":{"type":"string","title":"Message"},"type":'
+    '{"type":"string","title":"Error Type"},"input":{"title":"Input"},"ctx":'
+    '{"type":"object","title":"Context"}},"type":"object","required":["loc",'
+    '"msg","type"],"title":"ValidationError"}}}}')
+
+# Un intermédiaire qui réindente.
+IMMICH_ML_REINDENTED_BODY = (
+    "\n" + json.dumps(json.loads(IMMICH_ML_ROOT_BODY), indent=2) + "\n")
+# Le même document sous les séparateurs par défaut de json.dumps.
+IMMICH_ML_SPACED_BODY = json.dumps(json.loads(IMMICH_ML_ROOT_BODY))
+
+# Une valeur qui commence pareil sans s'y arrêter.
+IMMICH_ML_LONGER_VALUE_BODY = '{"message":"Immich ML API"}'
+# Le même littéral à la casse près.
+IMMICH_ML_LOWERCASE_BODY = '{"message":"immich ml"}'
+# La clé du produit parmi d'autres : ce n'est plus le document de root().
+IMMICH_ML_TRAILING_KEY_BODY = '{"message":"Immich ML","version":"3.4.2"}'
+IMMICH_ML_LEADING_KEY_BODY = '{"status":"ok","message":"Immich ML"}'
+# Une supervision qui recopie la réponse sous une clé à elle.
+IMMICH_ML_COMPOSITE_BODY = (
+    '{"checked_at":0,"immich_ml":' + IMMICH_ML_ROOT_BODY + "}")
+# Le document cité dans une valeur de chaîne d'un autre document.
+IMMICH_ML_QUOTED_IN_JSON_BODY = json.dumps(
+    {"message": IMMICH_ML_ROOT_BODY}, separators=(",", ":"))
+# Une page HTML qui cite le document — un billet, une issue.
+IMMICH_ML_QUOTED_IN_HTML_BODY = (
+    "<html><body><pre>" + IMMICH_ML_ROOT_BODY + "</pre></body></html>")
+# Le refus d'un intermédiaire qui authentifie, dans la même enveloppe.
+IMMICH_ML_PROXY_REFUSAL_BODY = '{"message":"Unauthorized"}'
+
+
+def immich_ml_block():
+    doc = load(IMMICH_ML_TEMPLATE)
+    blocks = [b for b in (doc.get("http") or [])
+              if "{{BaseURL}}%s" % IMMICH_ML_ROOT_ROUTE in (b.get("path") or [])]
+    assert blocks, "le template n'interroge pas GET /"
+    return blocks[0]
+
+
+def immich_ml_matcher():
+    found = [m for m in immich_ml_block().get("matchers") or []
+             if m.get("name") == "immich-ml-root"]
+    assert len(found) == 1, "matcher 'immich-ml-root' absent ou en double"
+    return found[0]
+
+
+def immich_ml_fires(status, body):
+    """Un bloc, une requête : `body` est la réponse que le moteur juge."""
+    return dsl_matcher_hits(immich_ml_matcher(), [(status, body)])
+
+
+def test_immich_ml_fixtures_hold_the_bodies_read_on_the_replica():
+    assert len(IMMICH_ML_ROOT_BODY.encode()) == 23, "la taille relevée"
+    assert json.loads(IMMICH_ML_ROOT_BODY) == {"message": "Immich ML"}, (
+        "un objet à une seule clé : ce que root() passe à ORJSONResponse")
+    assert len(IMMICH_ML_PING_BODY.encode()) == 4
+    assert len(IMMICH_ML_NOT_FOUND_BODY.encode()) == 22
+    assert len(IMMICH_ML_METHOD_NOT_ALLOWED_BODY.encode()) == 31
+
+    assert len(IMMICH_ML_PREDICT_MISSING_BODY.encode()) == 92
+    missing = json.loads(IMMICH_ML_PREDICT_MISSING_BODY)["detail"]
+    assert [(item["type"], item["loc"]) for item in missing] == [
+        ("missing", ["body", "entries"])], (
+        "la requête anonyme arrive à la validation du champ entries")
+
+    assert len(IMMICH_ML_OPENAPI_BODY.encode()) == 1818
+    openapi = json.loads(IMMICH_ML_OPENAPI_BODY)
+    assert openapi["info"]["title"] == "FastAPI", (
+        "aucun titre n'est passé au constructeur : le document ne nomme rien")
+    assert sorted(openapi["paths"]) == [
+        IMMICH_ML_ROOT_ROUTE, IMMICH_ML_PING_ROUTE, IMMICH_ML_PREDICT_ROUTE]
+    assert list(openapi["paths"][IMMICH_ML_PREDICT_ROUTE]) == ["post"]
+    form = openapi["components"]["schemas"]["Body_predict_predict_post"]
+    assert sorted(form["properties"]) == ["entries", "image", "text"], (
+        "les trois champs de formulaire de predict()")
+    assert form["required"] == ["entries"]
+    assert "securitySchemes" not in openapi["components"], (
+        "aucun schéma de sécurité n'est déclaré")
+
+    for body in (IMMICH_ML_REINDENTED_BODY, IMMICH_ML_SPACED_BODY):
+        assert body != IMMICH_ML_ROOT_BODY
+        assert json.loads(body) == json.loads(IMMICH_ML_ROOT_BODY)
+    for body in (IMMICH_ML_LONGER_VALUE_BODY, IMMICH_ML_LOWERCASE_BODY,
+                 IMMICH_ML_TRAILING_KEY_BODY, IMMICH_ML_LEADING_KEY_BODY,
+                 IMMICH_ML_COMPOSITE_BODY, IMMICH_ML_QUOTED_IN_JSON_BODY,
+                 IMMICH_ML_PROXY_REFUSAL_BODY):
+        assert json.loads(body) != json.loads(IMMICH_ML_ROOT_BODY)
+
+
+def test_immich_ml_probe_reads_the_root_and_never_calls_predict():
+    doc = load(IMMICH_ML_TEMPLATE)
+    assert request_routes(doc) == {("GET", IMMICH_ML_ROOT_ROUTE)}, (
+        "le template ne lit que GET / : POST /predict est ce que le constat "
+        "signale, /ping rend « pong » comme n'importe quel service")
+    assert len(doc["http"]) == 1
+    block = immich_ml_block()
+    assert str(block.get("method", "GET")).upper() == "GET"
+    assert block.get("path") == ["{{BaseURL}}%s" % IMMICH_ML_ROOT_ROUTE]
+    assert not block.get("body") and not block.get("raw")
+    assert not block.get("headers"), (
+        "aucun en-tête : c'est l'accès anonyme direct qui est constaté")
+    info = doc["info"]
+    meta = info.get("metadata") or {}
+    assert meta.get("max-request") == 1
+    assert meta.get("vendor") == "immich-app"
+    assert meta.get("product") == "immich-machine-learning"
+    assert info["severity"] == "medium"
+    description = re.sub(r"\s+", " ", info["description"])
+    for marker in ('@app.get("/")', 'ORJSONResponse({"message": "Immich ML"})',
+                   "Depends(update_state)",
+                   "has no security measures whatsoever",
+                   'immich_host: str = "[::]"', "immich_port: int = 3003",
+                   "3003:3003", "v3.4.2"):
+        assert marker in description, f"la description perd {marker}"
+    impact = re.sub(r"\s+", " ", info["impact"])
+    for marker in ("POST /predict", "entries", "snapshot_download"):
+        assert marker in impact, f"l'impact perd {marker}"
+    remediation = re.sub(r"\s+", " ", info["remediation"])
+    for marker in ("3003", "IMMICH_HOST"):
+        assert marker in remediation, f"la remédiation perd {marker}"
+
+
+def test_immich_ml_matcher_takes_the_root_document_whole_not_the_status():
+    matchers = immich_ml_block().get("matchers") or []
+    assert [m.get("type") for m in matchers] == ["dsl"]
+    expressions = immich_ml_matcher().get("dsl") or []
+    assert len(expressions) == 1
+    assert not any("status_code" in e for e in expressions), (
+        "le statut n'est pas lu : la racine rend 200 sur tout serveur vivant")
+    assert all("Immich ML" in e for e in expressions)
+    assert not any("pong" in e for e in expressions), (
+        "« pong » est la sonde de n'importe quel service")
+
+    for status, body, why in (
+            (200, IMMICH_ML_ROOT_BODY, "le corps relevé"),
+            (200, IMMICH_ML_ROOT_BODY + "\n", "le corps suivi d'un saut de "
+                                              "ligne"),
+            (200, IMMICH_ML_REINDENTED_BODY, "le document réindenté"),
+            (200, IMMICH_ML_SPACED_BODY, "le document espacé"),
+            (203, IMMICH_ML_ROOT_BODY, "le corps relayé sous un autre "
+                                       "statut")):
+        assert immich_ml_fires(status, body), (
+            f"le template ne reconnaît pas {why}")
+
+    for status, body, why in (
+            (200, IMMICH_ML_PING_BODY, "« pong » seul"),
+            (200, "", "un corps vide"),
+            (200, "{}", "un objet vide"),
+            (404, IMMICH_ML_NOT_FOUND_BODY, "le 404 de FastAPI"),
+            (405, IMMICH_ML_METHOD_NOT_ALLOWED_BODY, "le 405 de FastAPI"),
+            (422, IMMICH_ML_PREDICT_MISSING_BODY, "le 422 de /predict"),
+            (200, IMMICH_ML_OPENAPI_BODY, "le document OpenAPI"),
+            (200, IMMICH_ML_LONGER_VALUE_BODY, "une valeur plus longue"),
+            (200, IMMICH_ML_LOWERCASE_BODY, "le littéral en minuscules"),
+            (200, IMMICH_ML_TRAILING_KEY_BODY, "une clé ajoutée derrière"),
+            (200, IMMICH_ML_LEADING_KEY_BODY, "une clé ajoutée devant"),
+            (200, IMMICH_ML_COMPOSITE_BODY, "une supervision qui le recopie"),
+            (200, IMMICH_ML_QUOTED_IN_JSON_BODY, "le document cité en chaîne"),
+            (200, IMMICH_ML_QUOTED_IN_HTML_BODY, "une page HTML qui le cite"),
+            (401, IMMICH_ML_PROXY_REFUSAL_BODY, "le refus d'un intermédiaire"),
+            (200, OPEN_NOTEBOOK_ROOT_BODY, "la racine d'Open Notebook")):
+        assert not immich_ml_fires(status, body), (
+            f"le template conclut sur {why}")
+
+    assert not open_notebook_fires(
+        status=(404, IMMICH_ML_NOT_FOUND_BODY),
+        root=(200, IMMICH_ML_ROOT_BODY),
+        openapi=(200, IMMICH_ML_OPENAPI_BODY)), (
+        "le template Open Notebook conclut sur une instance Immich ML")
+    assert not open_notebook_fires(root=(200, IMMICH_ML_ROOT_BODY),
+                                   openapi=(200, IMMICH_ML_OPENAPI_BODY)), (
+        "le template Open Notebook prend la racine d'Immich ML pour la sienne")
+
+
+def test_immich_ml_carries_no_extractor_because_the_body_is_a_constant():
+    assert not immich_ml_block().get("extractors"), (
+        "le corps de la racine est une constante du dépôt, déjà fixée par le "
+        "matcher : l'extraire n'ajouterait rien au rapport")
+
+
+@pytest.mark.skipif(shutil.which("nuclei") is None, reason="nuclei absent")
+def test_immich_ml_matcher_compiles_and_fires_against_a_live_server():
+    """
+    `immich_ml_fires` rejoue le matcher en Python : seul un scan contre un
+    vrai serveur dit que le lexer de nuclei lit le motif pareil, que le moteur
+    n'émet qu'un GET sur la racine — jamais POST /predict —, et qu'aucun autre
+    template du pack ne déclenche sur un serveur qui rend, comme le produit,
+    « pong » sur /ping, un document OpenAPI au titre « FastAPI » et le 404 de
+    FastAPI ailleurs. /docs et /redoc, que le produit sert aussi, ne sont pas
+    rejoués ici : le pack entier a été lancé contre la réplique elle-même le
+    2026-12-08, et seul ce template y a conclu.
+    """
+    def scan(status, payload, content_type="application/json",
+             templates=IMMICH_ML_TEMPLATE):
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                length = int(self.headers.get("content-length") or 0)
+                if length:
+                    self.rfile.read(length)
+                seen.append((self.command, self.path,
+                             self.headers.get("Cookie"),
+                             self.headers.get("Authorization")))
+                get = self.command == "GET"
+                refused = (405, IMMICH_ML_METHOD_NOT_ALLOWED_BODY,
+                           "application/json")
+                if self.path == IMMICH_ML_ROOT_ROUTE:
+                    self.reply(*((status, payload, content_type) if get
+                                 else refused))
+                elif self.path == IMMICH_ML_PING_ROUTE:
+                    self.reply(*((200, IMMICH_ML_PING_BODY,
+                                  "text/plain; charset=utf-8") if get
+                                 else refused))
+                elif self.path == IMMICH_ML_OPENAPI_ROUTE and get:
+                    self.reply(200, IMMICH_ML_OPENAPI_BODY, "application/json")
+                elif self.path == IMMICH_ML_PREDICT_ROUTE:
+                    self.reply(*((422, IMMICH_ML_PREDICT_MISSING_BODY,
+                                  "application/json")
+                                 if self.command == "POST" else refused))
+                else:
+                    self.reply(404, IMMICH_ML_NOT_FOUND_BODY,
+                               "application/json")
+
+            do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = do_GET
+            do_OPTIONS = do_GET
+
+            def reply(self, code, body, ctype):
+                data = body.encode()
+                self.send_response_only(code)
+                self.send_header("server", "uvicorn")
+                self.send_header("content-type", ctype)
+                self.send_header("content-length", str(len(data)))
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            r = subprocess.run(
+                ["nuclei", "-t", templates,
+                 "-u", "http://127.0.0.1:%d" % server.server_port,
+                 "-duc", "-auth=false", "-jsonl", "-silent", "-omit-raw"],
+                capture_output=True, text=True, timeout=180,
+                stdin=subprocess.DEVNULL,
+            )
+        finally:
+            server.shutdown()
+        assert r.returncode == 0, r.stdout + r.stderr
+        lines = [json.loads(line) for line in r.stdout.splitlines()
+                 if line.strip()]
+        return seen, [(item.get("template-id"), item.get("matcher-name"),
+                       sorted(item.get("extracted-results") or []))
+                      for item in lines]
+
+    seen, hits = scan(200, IMMICH_ML_ROOT_BODY)
+    assert seen == [("GET", IMMICH_ML_ROOT_ROUTE, None, None)], (
+        f"un GET sur la racine, sans cookie ni autorisation — {seen}")
+    assert hits == [("immich-machine-learning-exposed", "immich-ml-root",
+                     [])], hits
+
+    seen, hits = scan(200, IMMICH_ML_REINDENTED_BODY)
+    assert [name for _, name, _ in hits] == ["immich-ml-root"], hits
+    assert not any(path == IMMICH_ML_PREDICT_ROUTE or command != "GET"
+                   for command, path, _, _ in seen), seen
+
+    for status, payload, ctype in (
+            (200, IMMICH_ML_PING_BODY, "text/plain; charset=utf-8"),
+            (404, IMMICH_ML_NOT_FOUND_BODY, "application/json"),
+            (200, IMMICH_ML_LONGER_VALUE_BODY, "application/json"),
+            (200, IMMICH_ML_TRAILING_KEY_BODY, "application/json"),
+            (200, IMMICH_ML_COMPOSITE_BODY, "application/json"),
+            (200, IMMICH_ML_QUOTED_IN_HTML_BODY, "text/html"),
+            (200, OPEN_NOTEBOOK_ROOT_BODY, "application/json")):
+        _, hits = scan(status, payload, ctype)
+        assert hits == [], (status, payload[:120], hits)
+
+    # Le pack entier contre le même serveur : seul ce template conclut.
+    _, hits = scan(200, IMMICH_ML_ROOT_BODY, templates=TEMPLATES_DIR)
+    assert [template for template, _, _ in hits] == [
+        "immich-machine-learning-exposed"], hits

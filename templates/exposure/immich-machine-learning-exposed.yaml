@@ -1,0 +1,198 @@
+id: immich-machine-learning-exposed
+
+info:
+  name: Immich Machine Learning - Unauthenticated Inference Service Exposed
+  author: popy21
+  severity: medium
+  description: |
+    Immich (immich-app/immich, « High performance self-hosted photo and video
+    management solution », 121 094 étoiles, licence AGPL-3.0, dépôt non
+    archivé, dernier envoi le 2026-12-08) confie la recherche sémantique, la
+    détection de visages et l'OCR à un microservice d'inférence à part, le
+    dossier machine-learning/ du dépôt, publié comme image
+    ghcr.io/immich-app/immich-machine-learning. Ce n'est pas le serveur Immich
+    — l'API des photos, sur 2283 — que ce template lit, mais ce microservice,
+    que le serveur interroge par POST /predict.
+    GET / est la lecture qui nomme le produit. machine-learning/immich_ml/main.py
+    déclare « @app.get("/") async def root() -> ORJSONResponse: return
+    ORJSONResponse({"message": "Immich ML"}) » : un objet à une seule clé,
+    écrit en dur, que le handler rend sans rien consulter. C'est ce document
+    entier — {"message":"Immich ML"} — qui est matché, jamais le statut HTTP.
+    L'autre route en GET, « @app.get("/ping") def ping() -> PlainTextResponse:
+    return PlainTextResponse("pong") », n'est pas lue : « pong » est la sonde
+    de n'importe quel service.
+    L'absence d'authentification n'est pas un réglage manqué mais une
+    fonctionnalité absente du produit. L'application est construite par
+    « app = FastAPI(lifespan=lifespan) », sans add_middleware ni
+    @app.middleware, et ne déclare que trois routes : GET /, GET /ping et
+    « @app.post("/predict", dependencies=[Depends(update_state)]) ». Les deux
+    seuls Depends du fichier sont update_state, qui incrémente active_requests,
+    pose « last_called = time.time() » et annule la libération de mémoire en
+    attente, et get_entries, qui valide le champ de formulaire entries
+    (« PIPELINE_REQUEST.validate_json(entries) ») : aucun ne lit un en-tête,
+    un cookie ou un jeton. Le serveur Immich, de son côté, n'en envoie pas :
+    server/src/repositories/machine-learning.repository.ts fait
+    « fetch(new URL('predict', url), { method: 'POST', body: formData }) »,
+    sans en-tête. La documentation le dit en toutes lettres, page Remote
+    machine learning : « as an internal service, the machine learning container
+    has no security measures whatsoever. Please be mindful of where it's
+    deployed and who can access it. »
+    Hôte et port. machine-learning/immich_ml/config.py déclare, dans
+    NonPrefixedSettings, « immich_host: str = "[::]" » et « immich_port: int =
+    3003 » — les variables IMMICH_HOST et IMMICH_PORT, sans préfixe.
+    immich_ml/__main__.py en tire « bind_address =
+    f"{bind_host}:{non_prefixed_settings.immich_port}" » et lance
+    « python -m gunicorn immich_ml.main:app -k
+    immich_ml.config.CustomUvicornWorker … -b bind_address » ; le Dockerfile
+    finit par « CMD ["python", "-m", "immich_ml"] ». Le service écoute donc sur
+    toutes les interfaces du conteneur, port 3003, sans aucun drapeau. Ce qui
+    décide de l'exposition est la publication du port : le
+    docker/docker-compose.yml de la release ne publie que « '2283:2283' »,
+    celui du serveur, et laisse le microservice sur le réseau interne de
+    compose ; la page Remote machine learning, qui propose de le déporter sur
+    une machine plus puissante, publie dans son exemple « ports: - 3003:3003 »,
+    soit toutes les interfaces de cet hôte-là.
+    Relevé sur une réplique : __init__.py, __main__.py, main.py, config.py,
+    schemas.py, gunicorn_conf.py, allocator.py, pipeline.py, models/cache.py et
+    models/constants.py du tag v3.4.2 (publié le 2026-11-18), intacts — main.py
+    y est identique octet pour octet à la branche main du 2026-12-08 —, sous
+    Python 3.12.8, FastAPI 0.165.0, Starlette 1.10.0, orjson 3.13.0,
+    gunicorn 27.0.1, uvicorn 0.54.0 et pydantic 2.14.4, les versions du
+    uv.lock de la branche main. La couche modèles est bouchonnée — models/base.py,
+    models/transforms.py, les classes de models/clip, models/facial_recognition
+    et models/ocr, sessions/ort.py et les deux exceptions d'onnxruntime — :
+    aucun modèle n'est chargé et aucune inférence n'a tourné. Le lancement est
+    celui du produit, « python -m immich_ml », avec IMMICH_HOST=127.0.0.1 et
+    IMMICH_PORT=38603. Sans aucun en-tête, GET / rend 200, content-type:
+    application/json, server: uvicorn, 23 octets, {"message":"Immich ML"} ;
+    GET /ping rend 200, text/plain; charset=utf-8, 4 octets, pong ; GET /nope
+    rend le 404 de FastAPI, 22 octets, {"detail":"Not Found"} ; POST / rend
+    405, {"detail":"Method Not Allowed"}. GET /openapi.json rend 200,
+    1818 octets, avec "title":"FastAPI" — le défaut du framework, aucun titre
+    n'étant passé au constructeur — et les trois chemins /, /ping et /predict :
+    il ne nomme rien et n'est pas lu. POST /predict sans corps ni en-tête,
+    émis sur la réplique seulement, rend 422, 92 octets,
+    {"detail":[{"type":"missing","loc":["body","entries"],"msg":"Field
+    required","input":null}]} : la requête anonyme arrive à la validation des
+    champs de la route, sans qu'aucune identité lui soit demandée.
+    Lignée. Le littéral est stable : les tags v1.80.0, v1.91.0 et v1.106.0
+    l'écrivent dans machine-learning/app/main.py (« @app.get("/",
+    response_model=MessageResponse) async def root() -> dict[str, str]: return
+    {"message": "Immich ML"} »), v1.131.0, v2.0.0 et v3.4.2 dans
+    machine-learning/immich_ml/main.py. Ces formes anciennes sont lues dans le
+    code des tags, non relevées.
+    Limites. Le constat est une lecture de GET / : il établit que le
+    microservice répond à un appelant anonyme, et le code qu'aucune de ses
+    routes ne demande d'identité. Un intermédiaire qui ne garderait que
+    /predict en laissant passer la racine donnerait un constat sur une instance
+    dont l'inférence est fermée — POST /predict n'est jamais appelé pour le
+    vérifier ; un intermédiaire qui réécrirait le corps de la racine n'en donne
+    aucun. Le chargement des modèles et l'inférence elle-même sont lus dans le
+    code, pas exécutés.
+  impact: |
+    Le constat est qu'un service d'inférence dont le code ne porte aucune
+    authentification répond à un appelant anonyme, sur le matériel de
+    l'exploitant — CPU, ou GPU avec les images -cuda, -openvino, -rocm, -armnn
+    et -rknn que le Dockerfile construit.
+    POST /predict est servi par la même application. Il reçoit en
+    multipart/form-data le champ entries, un document JSON qui nomme les tâches
+    et les modèles (« clip », « facial-recognition », « ocr », dont chaque
+    emplacement porte un « modelName »), et image ou text : n'importe quel
+    appelant obtient des
+    embeddings CLIP de texte ou d'image, de la détection et de la
+    reconnaissance de visages et de l'OCR, sans compte à débiter et sans limite
+    de débit.
+    Le nom du modèle est choisi par l'appelant parmi ceux que
+    models/constants.py connaît, et un modèle absent du cache est rapatrié à la
+    demande : InferenceModel.load() appelle download(), qui fait
+    « snapshot_download(f"{settings.model_organization}/{self.model_name}", …,
+    cache_dir=self.cache_dir, local_dir=self.cache_dir) », puis le charge en
+    mémoire. Un appelant anonyme peut donc faire télécharger et charger des
+    modèles que l'exploitant n'a pas choisis, sur le disque du volume /cache
+    et dans la mémoire de la machine.
+    Le service ne garde pas les images qu'on lui soumet — la documentation :
+    « The machine learning container does not persist this data or associate it
+    with a particular user » — : ce qui est exposé est de la capacité de
+    calcul, pas la photothèque. Rien de tout cela ne sera attribué, le service
+    n'ayant jamais réclamé d'identité. La détection, elle, ne touche à rien :
+    GET / ne rend qu'une constante.
+  remediation: |
+    Il n'y a rien à activer dans le produit : immich_ml/main.py ne déclare ni
+    clé d'API ni dépendance d'authentification, et la documentation le présente
+    comme un service interne « with no security measures whatsoever ». Le
+    contrôle d'accès se pose donc autour de lui.
+    Ne pas publier le port 3003 sur une interface non maîtrisée. Quand le
+    microservice tourne sur le même hôte que le serveur Immich, retirer toute
+    section « ports » de son service : le docker-compose.yml de la release
+    n'en porte pas, et le serveur le joint par le réseau de compose
+    (http://immich-machine-learning:3003). Quand il est déporté comme le
+    propose la page Remote machine learning, remplacer « 3003:3003 » par une
+    publication liée à une adresse privée (« 10.0.0.5:3003:3003 », l'adresse
+    d'un VPN ou d'un réseau interne) et n'admettre au pare-feu que l'adresse
+    du serveur Immich. Hors conteneur, IMMICH_HOST restreint l'écoute de
+    gunicorn à une interface.
+    Après une exposition, relire les journaux du conteneur — chaque
+    téléchargement y est tracé par « Downloading … model … This may take a
+    while. » — et le contenu du volume /cache pour y repérer des modèles que
+    l'exploitant n'a pas configurés, puis l'usage du processeur ou du GPU.
+    Vérifier enfin, depuis l'extérieur du périmètre, que GET / ne rend plus
+    {"message":"Immich ML"}.
+  reference:
+    - https://docs.immich.app/guides/remote-machine-learning
+    - https://github.com/immich-app/immich
+    - https://github.com/immich-app/immich/blob/v3.4.2/machine-learning/immich_ml/main.py
+    - https://github.com/immich-app/immich/blob/v3.4.2/machine-learning/immich_ml/config.py
+    - https://github.com/immich-app/immich/blob/v3.4.2/machine-learning/immich_ml/__main__.py
+    - https://github.com/immich-app/immich/blob/v3.4.2/machine-learning/immich_ml/models/base.py
+    - https://github.com/immich-app/immich/blob/v3.4.2/machine-learning/Dockerfile
+    - https://github.com/immich-app/immich/blob/v3.4.2/docker/docker-compose.yml
+    - https://github.com/immich-app/immich/blob/v3.4.2/server/src/repositories/machine-learning.repository.ts
+  metadata:
+    max-request: 1
+    vendor: immich-app
+    product: immich-machine-learning
+  tags: ai,ml,immich,immich-machine-learning,inference,clip,ocr,face-recognition,exposure,unauth,misconfig
+
+http:
+  # Une seule lecture, et c'est la route du produit qui ne lui fait rien
+  # faire : root() rend une constante écrite dans le fichier source, sans
+  # toucher au cache de modèles ni au compteur de requêtes — update_state
+  # n'est accroché qu'à /predict.
+  #
+  # En lecture seule, et strictement. Le même serveur sert POST /predict, qui
+  # ferait tourner un modèle sur le matériel de l'exploitant et, pour un
+  # modèle absent du cache, le lui ferait télécharger : c'est l'abus que le
+  # constat signale, pas ce qu'un scanner a le droit de faire pour l'établir.
+  #
+  # GET /ping n'est pas interrogé : « pong » est la sonde de n'importe quel
+  # service. GET /openapi.json non plus : son titre est « FastAPI », le défaut
+  # du framework.
+  - method: GET
+    path:
+      - "{{BaseURL}}/"
+
+    matchers:
+      # Le discriminant est le document que root() rend, pris entier : un
+      # objet à une seule clé, « message », dont la valeur est le littéral
+      # « Immich ML ». L'ancrage aux deux bouts du corps détouré dit que
+      # l'instance a répondu d'elle-même : il écarte la page qui cite la
+      # phrase, la supervision qui recopie la charge utile sous une clé à elle
+      # et le document plus grand qui porterait la même clé parmi d'autres.
+      # Les \s* absorbent l'intermédiaire qui réindente ce qu'orjson sérialise
+      # compact, et trim_space le saut de ligne qu'il ajoute en relayant.
+      #
+      # La valeur est fermée par son guillemet : « Immich ML API » ou
+      # « Immich ML is running » ne sont pas ce littéral.
+      #
+      # Le code HTTP n'entre pas dans l'expression : la racine rend 200 sur
+      # n'importe quel serveur vivant, donc il ne sépare rien — seul le corps
+      # le fait.
+      - type: dsl
+        name: immich-ml-root
+        dsl:
+          - 'regex("^\\{\\s*\"message\"\\s*:\\s*\"Immich ML\"\\s*\\}$", trim_space(body))'
+
+    # Pas d'extracteur, et c'est délibéré : le corps est une constante du
+    # dépôt, déjà fixée tout entière par le matcher. Il ne porte ni version,
+    # ni nom de modèle chargé, ni matériel — rien qui daterait ou décrirait
+    # l'instance, et le recopier dans le rapport n'y ajouterait rien.

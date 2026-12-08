@@ -29,7 +29,7 @@ est ouvert.
 amont.
 
 <!-- couverture -->
-176 templates, 173 produits.
+177 templates, 174 produits.
 
 | Produit | Template | Sévérité |
 | --- | --- | --- |
@@ -88,6 +88,7 @@ amont.
 | hami | [`hami-metrics-exposed`](templates/exposure/hami-metrics-exposed.yaml) | medium |
 | hayhooks | [`hayhooks-status-exposed`](templates/exposure/hayhooks-status-exposed.yaml) | high |
 | holmesgpt | [`holmesgpt-api-info-exposed`](templates/exposure/holmesgpt-api-info-exposed.yaml) | high |
+| immich-machine-learning | [`immich-machine-learning-exposed`](templates/exposure/immich-machine-learning-exposed.yaml) | medium |
 | infinity | [`infinity-embedding-server-exposed`](templates/exposure/infinity-embedding-server-exposed.yaml) | medium |
 | infinity-db | [`infinity-db-databases-exposed`](templates/exposure/infinity-db-databases-exposed.yaml) | high |
 | inspect-ai | [`inspect-ai-view-exposed`](templates/exposure/inspect-ai-view-exposed.yaml) | medium |
