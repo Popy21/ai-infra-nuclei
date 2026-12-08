@@ -64111,3 +64111,466 @@ def test_immich_ml_matcher_compiles_and_fires_against_a_live_server():
     _, hits = scan(200, IMMICH_ML_ROOT_BODY, templates=TEMPLATES_DIR)
     assert [template for template, _, _ in hits] == [
         "immich-machine-learning-exposed"], hits
+
+
+# --------------------------------------------------------------------------
+# NVIDIA AIStore (NVIDIA/aistore) : stockage objet en grappe pour les charges
+# d'IA. La passerelle sert sans jeton, par défaut — « By default, the
+# AIStore deployment does not launch the AuthN server » —, la carte du
+# cluster et la liste des buckets.
+#
+# Ce que cette section amarre, et qui ne se devine pas :
+#
+#   - les corps sont ceux de deux instances réelles : aisnode compilé depuis
+#     le tag v1.5.2, un proxy et un target sur 127.0.0.1, l'une sans
+#     authentification (48730/48731), l'autre avec client_auth_required
+#     (48760/48761) ;
+#   - la carte fait 1542 octets et se ferme sur la version en chaîne ; au
+#     démarrage elle existe déjà, avec uuid et creation_time vides ;
+#   - GET /v1/buckets?provider=ais rend « [] » sur un cluster vide — la
+#     forme sans fournisseur rend « null », parce qu'elle passe par un target ;
+#   - authentification activée, les deux routes rendent 401 « token
+#     required » : la carte n'est pas publique sous ce réglage ;
+#   - un target ne sert pas /v1/cluster : 400 « invalid request URI ».
+
+AISTORE_TEMPLATE = os.path.join(TEMPLATES_DIR, "exposure",
+                                "aistore-cluster-map-exposed.yaml")
+
+AISTORE_SMAP_ROUTE = "/v1/cluster?what=smap"
+AISTORE_BUCKETS_ROUTE = "/v1/buckets?provider=ais"
+
+# Verbatim, instance v1.5.2 sans authentification : GET /v1/cluster?what=smap
+# (GET /v1/daemon?what=smap rend le même, octet pour octet).
+AISTORE_SMAP_BODY = (
+    '{"pmap":{"FHIp48730":{"public_net":{"node_ip_addr":"127.0.0.1","daemon_'
+    'port":"48730","direct_url":"http://127.0.0.1:48730"},"intra_data_net":{'
+    '"node_ip_addr":"127.0.0.1","daemon_port":"48750","direct_url":"http://1'
+    '27.0.0.1:48750"},"intra_control_net":{"node_ip_addr":"127.0.0.1","daemo'
+    'n_port":"48740","direct_url":"http://127.0.0.1:48740"},"daemon_type":"p'
+    'roxy","daemon_id":"FHIp48730","flags":2,"id_digest":1327031798853753134'
+    '7,"verifying_key":"O9+t7/DxIajCaDId35yzWUQQ8ZDMW2BjxVx9fCPHb/g="}},"pro'
+    'xy_si":{"public_net":{"node_ip_addr":"127.0.0.1","daemon_port":"48730",'
+    '"direct_url":"http://127.0.0.1:48730"},"intra_data_net":{"node_ip_addr"'
+    ':"127.0.0.1","daemon_port":"48750","direct_url":"http://127.0.0.1:48750'
+    '"},"intra_control_net":{"node_ip_addr":"127.0.0.1","daemon_port":"48740'
+    '","direct_url":"http://127.0.0.1:48740"},"daemon_type":"proxy","daemon_'
+    'id":"FHIp48730","flags":2,"id_digest":13270317988537531347,"verifying_k'
+    'ey":"O9+t7/DxIajCaDId35yzWUQQ8ZDMW2BjxVx9fCPHb/g="},"tmap":{"Vvut48731"'
+    ':{"public_net":{"node_ip_addr":"127.0.0.1","daemon_port":"48731","direc'
+    't_url":"http://127.0.0.1:48731"},"intra_data_net":{"node_ip_addr":"127.'
+    '0.0.1","daemon_port":"48751","direct_url":"http://127.0.0.1:48751"},"in'
+    'tra_control_net":{"node_ip_addr":"127.0.0.1","daemon_port":"48741","dir'
+    'ect_url":"http://127.0.0.1:48741"},"daemon_type":"target","daemon_id":"'
+    'Vvut48731","flags":0,"id_digest":13669044554009173904,"verifying_key":"'
+    'W3Rxs2PT+ILKc1D6iF2sx9QLf9NYKFoqQ/bWzaEg2Ts="}},"uuid":"bfoIaMalB2s","c'
+    'reation_time":"2026-12-08 13:17:01","version":"4"}\n')
+# Même instance, quelques secondes après le lancement, relevé à l'écran : le
+# cluster n'a pas encore son identifiant. Le corps est reconstitué depuis la
+# carte ci-dessus — drapeaux du proxy à 0, uuid et creation_time vides,
+# version 2 — et retombe sur les 1512 octets relevés.
+AISTORE_SMAP_STARTING_BODY = (
+    '{"pmap":{"FHIp48730":{"public_net":{"node_ip_addr":"127.0.0.1","daemon_'
+    'port":"48730","direct_url":"http://127.0.0.1:48730"},"intra_data_net":{'
+    '"node_ip_addr":"127.0.0.1","daemon_port":"48750","direct_url":"http://1'
+    '27.0.0.1:48750"},"intra_control_net":{"node_ip_addr":"127.0.0.1","daemo'
+    'n_port":"48740","direct_url":"http://127.0.0.1:48740"},"daemon_type":"p'
+    'roxy","daemon_id":"FHIp48730","flags":0,"id_digest":1327031798853753134'
+    '7,"verifying_key":"O9+t7/DxIajCaDId35yzWUQQ8ZDMW2BjxVx9fCPHb/g="}},"pro'
+    'xy_si":{"public_net":{"node_ip_addr":"127.0.0.1","daemon_port":"48730",'
+    '"direct_url":"http://127.0.0.1:48730"},"intra_data_net":{"node_ip_addr"'
+    ':"127.0.0.1","daemon_port":"48750","direct_url":"http://127.0.0.1:48750'
+    '"},"intra_control_net":{"node_ip_addr":"127.0.0.1","daemon_port":"48740'
+    '","direct_url":"http://127.0.0.1:48740"},"daemon_type":"proxy","daemon_'
+    'id":"FHIp48730","flags":0,"id_digest":13270317988537531347,"verifying_k'
+    'ey":"O9+t7/DxIajCaDId35yzWUQQ8ZDMW2BjxVx9fCPHb/g="},"tmap":{"Vvut48731"'
+    ':{"public_net":{"node_ip_addr":"127.0.0.1","daemon_port":"48731","direc'
+    't_url":"http://127.0.0.1:48731"},"intra_data_net":{"node_ip_addr":"127.'
+    '0.0.1","daemon_port":"48751","direct_url":"http://127.0.0.1:48751"},"in'
+    'tra_control_net":{"node_ip_addr":"127.0.0.1","daemon_port":"48741","dir'
+    'ect_url":"http://127.0.0.1:48741"},"daemon_type":"target","daemon_id":"'
+    'Vvut48731","flags":0,"id_digest":13669044554009173904,"verifying_key":"'
+    'W3Rxs2PT+ILKc1D6iF2sx9QLf9NYKFoqQ/bWzaEg2Ts="}},"uuid":"","creation_tim'
+    'e":"","version":"2"}\n')
+# Verbatim, même instance : GET /v1/buckets?provider=ais, cluster sans bucket.
+AISTORE_BUCKETS_EMPTY_BODY = "[]\n"
+# Verbatim, même instance, après la création de deux buckets sur la
+# réplique.
+AISTORE_BUCKETS_BODY = (
+    '[{"name":"imagenet-train","provider":"ais","namespace":{"uuid":"","name'
+    '":""}},{"name":"llm-corpus","provider":"ais","namespace":{"uuid":"","na'
+    'me":""}}]\n')
+# Verbatim, même instance, cluster sans bucket : GET /v1/buckets sans
+# fournisseur, et GET /v1/buckets/ avec le corps {"action": "list"}.
+AISTORE_BUCKETS_NULL_BODY = "null\n"
+# Verbatim, instance v1.5.2 avec client_auth_required : les deux routes.
+AISTORE_TOKEN_REQUIRED_SMAP_BODY = (
+    '{"message":"token required","method":"GET","url_path":"/v1/cluster","re'
+    'mote_addr":"127.0.0.1:63193","caller":"","node":"p[BjQp48760]","status"'
+    ':401}\n')
+AISTORE_TOKEN_REQUIRED_BUCKETS_BODY = (
+    '{"message":"token required","method":"GET","url_path":"/v1/buckets","re'
+    'mote_addr":"127.0.0.1:63226","caller":"","node":"p[BjQp48760]","status"'
+    ':401}\n')
+# Verbatim, target de l'instance sans authentification : GET
+# /v1/cluster?what=smap.
+AISTORE_TARGET_CLUSTER_BODY = (
+    '{"message":"invalid request URI: \'GET /v1/cluster?what=smap\' from 127.0'
+    '.0.1:63233","method":"GET","url_path":"/v1/cluster","remote_addr":"127.'
+    '0.0.1:63233","caller":"","node":"t[Vvut48731]","status":400}\n')
+# Verbatim, target de l'instance avec authentification : GET
+# /v1/buckets?provider=ais.
+AISTORE_TARGET_DENIED_BODY = (
+    '{"message":"direct target access denied","method":"GET","url_path":"/v1'
+    '/buckets","remote_addr":"127.0.0.1:63230","caller":"","node":"t[VBTt487'
+    '61]","status":403}\n')
+# Verbatim, passerelle sans authentification : GET /nope.
+AISTORE_BAD_URI_BODY = (
+    '{"message":"invalid request URI: \'GET /nope\' from 127.0.0.1:63202","met'
+    'hod":"GET","url_path":"/nope","remote_addr":"127.0.0.1:63202","caller":'
+    '"","node":"p[FHIp48730]","status":400}\n')
+
+# Un intermédiaire qui réindente.
+AISTORE_SMAP_REINDENTED_BODY = (
+    "\n" + json.dumps(json.loads(AISTORE_SMAP_BODY), indent=2) + "\n")
+AISTORE_BUCKETS_REINDENTED_BODY = (
+    "\n" + json.dumps(json.loads(AISTORE_BUCKETS_BODY), indent=2) + "\n")
+# Une supervision qui recopie la carte sous une clé à elle.
+AISTORE_SMAP_COMPOSITE_BODY = (
+    '{"checked_at":0,"smap":' + AISTORE_SMAP_BODY + "}")
+# Une page HTML qui cite la carte — un billet, une issue.
+AISTORE_SMAP_QUOTED_IN_HTML_BODY = (
+    "<html><body><pre>" + AISTORE_SMAP_BODY + "</pre></body></html>")
+# La version en nombre : ce n'est pas ce que « version,string » sérialise.
+AISTORE_SMAP_NUMERIC_VERSION_BODY = AISTORE_SMAP_BODY.replace(
+    '"version":"4"', '"version":4')
+# Une carte sans proxy primaire, et une sans table des targets.
+AISTORE_SMAP_NO_PRIMARY_BODY = AISTORE_SMAP_BODY.replace(
+    '"proxy_si"', '"primary"')
+AISTORE_SMAP_NO_TMAP_BODY = AISTORE_SMAP_BODY.replace('"tmap"', '"targets"')
+# Un tableau qui n'est pas une liste de buckets.
+AISTORE_FOREIGN_ARRAY_BODY = '[{"id":1,"name":"imagenet-train"}]'
+
+
+def aistore_block():
+    doc = load(AISTORE_TEMPLATE)
+    blocks = [b for b in (doc.get("http") or [])
+              if "{{BaseURL}}%s" % AISTORE_SMAP_ROUTE in (b.get("path") or [])]
+    assert blocks, "le template n'interroge pas GET /v1/cluster?what=smap"
+    return blocks[0]
+
+
+def aistore_matcher():
+    found = [m for m in aistore_block().get("matchers") or []
+             if m.get("name") == "aistore-cluster-map"]
+    assert len(found) == 1, "matcher 'aistore-cluster-map' absent ou en double"
+    return found[0]
+
+
+def aistore_fires(smap, buckets):
+    """Deux requêtes, dans l'ordre du template : la carte, les buckets."""
+    return dsl_matcher_hits(aistore_matcher(), [smap, buckets])
+
+
+def test_aistore_fixtures_hold_the_bodies_read_on_the_instances():
+    assert len(AISTORE_SMAP_BODY.encode()) == 1542, "la taille relevée"
+    smap = json.loads(AISTORE_SMAP_BODY)
+    assert list(smap) == ["pmap", "proxy_si", "tmap", "uuid", "creation_time",
+                          "version"], "l'ordre des champs de Smap, sans ext"
+    assert smap["version"] == "4", "« version,string » : une chaîne"
+    assert smap["uuid"] == "bfoIaMalB2s"
+    assert list(smap["pmap"]) == ["FHIp48730"]
+    assert list(smap["tmap"]) == ["Vvut48731"]
+    assert smap["proxy_si"] == smap["pmap"]["FHIp48730"], (
+        "le proxy primaire est l'unique proxy de la carte")
+    for node, kind in ((smap["proxy_si"], "proxy"),
+                       (smap["tmap"]["Vvut48731"], "target")):
+        assert list(node)[:3] == ["public_net", "intra_data_net",
+                                  "intra_control_net"]
+        assert list(node["public_net"]) == ["node_ip_addr", "daemon_port",
+                                            "direct_url"]
+        assert node["daemon_type"] == kind
+
+    assert len(AISTORE_SMAP_STARTING_BODY.encode()) == 1512
+    starting = json.loads(AISTORE_SMAP_STARTING_BODY)
+    assert (starting["uuid"], starting["creation_time"],
+            starting["version"]) == ("", "", "2"), (
+        "la carte existe avant que le cluster ait son identifiant")
+    assert list(starting["tmap"]) == ["Vvut48731"]
+
+    assert len(AISTORE_BUCKETS_EMPTY_BODY.encode()) == 3
+    assert json.loads(AISTORE_BUCKETS_EMPTY_BODY) == []
+    assert len(AISTORE_BUCKETS_NULL_BODY.encode()) == 5
+    assert json.loads(AISTORE_BUCKETS_NULL_BODY) is None
+    assert len(AISTORE_BUCKETS_BODY.encode()) == 152
+    assert json.loads(AISTORE_BUCKETS_BODY) == [
+        {"name": name, "provider": "ais",
+         "namespace": {"uuid": "", "name": ""}}
+        for name in ("imagenet-train", "llm-corpus")]
+
+    for body, size, path in (
+            (AISTORE_TOKEN_REQUIRED_SMAP_BODY, 148, "/v1/cluster"),
+            (AISTORE_TOKEN_REQUIRED_BUCKETS_BODY, 148, "/v1/buckets")):
+        assert len(body.encode()) == size
+        refusal = json.loads(body)
+        assert (refusal["message"], refusal["status"], refusal["url_path"],
+                refusal["node"]) == ("token required", 401, path,
+                                     "p[BjQp48760]")
+    assert len(AISTORE_TARGET_CLUSTER_BODY.encode()) == 203
+    assert json.loads(AISTORE_TARGET_CLUSTER_BODY)["node"] == "t[Vvut48731]"
+    assert json.loads(AISTORE_TARGET_DENIED_BODY)["message"] == (
+        "direct target access denied")
+    assert len(AISTORE_BAD_URI_BODY.encode()) == 181
+    assert json.loads(AISTORE_BAD_URI_BODY)["status"] == 400
+
+    assert json.loads(AISTORE_SMAP_REINDENTED_BODY) == smap
+    assert json.loads(AISTORE_SMAP_NUMERIC_VERSION_BODY)["version"] == 4
+    assert "proxy_si" not in json.loads(AISTORE_SMAP_NO_PRIMARY_BODY)
+    assert "tmap" not in json.loads(AISTORE_SMAP_NO_TMAP_BODY)
+
+
+def test_aistore_probe_reads_the_map_and_the_bucket_list_and_writes_nothing():
+    doc = load(AISTORE_TEMPLATE)
+    assert request_routes(doc) == {("GET", AISTORE_SMAP_ROUTE),
+                                   ("GET", AISTORE_BUCKETS_ROUTE)}, (
+        "deux lectures sur la passerelle, rien d'autre")
+    assert len(doc["http"]) == 1
+    block = aistore_block()
+    assert str(block.get("method", "GET")).upper() == "GET"
+    assert block.get("path") == ["{{BaseURL}}%s" % AISTORE_SMAP_ROUTE,
+                                 "{{BaseURL}}%s" % AISTORE_BUCKETS_ROUTE], (
+        "la carte est body_1, la liste des buckets body_2")
+    assert block.get("req-condition") is True
+    assert not block.get("body") and not block.get("raw"), (
+        "aucun corps : create-bck et destroy-bck sont ce que le constat "
+        "signale")
+    assert not block.get("headers"), (
+        "aucun en-tête : c'est l'accès anonyme direct qui est constaté")
+    info = doc["info"]
+    meta = info.get("metadata") or {}
+    assert meta.get("max-request") == 2
+    assert meta.get("vendor") == "nvidia"
+    assert meta.get("product") == "aistore"
+    assert info["severity"] == "high"
+    description = re.sub(r"\s+", " ", info["description"])
+    for marker in ("GET /v1/cluster?what=smap", "GET /v1/daemon?what=smap",
+                   "version,string", "proxy_si",
+                   "does not launch the AuthN server",
+                   "auth.client_auth_required true",
+                   "apc.AceShowCluster", "apc.AceListBuckets",
+                   "token required", "v1.5.2", "http://localhost:8080"):
+        assert marker in description, f"la description perd {marker}"
+    impact = re.sub(r"\s+", " ", info["impact"])
+    for marker in ("create-bck", "destroy-bck", "intra-cluster"):
+        assert marker in impact, f"l'impact perd {marker}"
+    remediation = re.sub(r"\s+", " ", info["remediation"])
+    for marker in ("auth.client_auth_required true", "token required"):
+        assert marker in remediation, f"la remédiation perd {marker}"
+
+
+def test_aistore_matcher_needs_the_map_and_a_granted_bucket_list():
+    matchers = aistore_block().get("matchers") or []
+    assert [m.get("type") for m in matchers] == ["dsl"]
+    matcher = aistore_matcher()
+    assert matcher.get("condition") == "and"
+    expressions = matcher.get("dsl") or []
+    assert not any("status_code" in e for e in expressions), (
+        "le statut n'est lu nulle part : ce sont les deux corps qui séparent")
+    for key in ("pmap", "proxy_si", "tmap", "version"):
+        assert any(key in e and "body_1" in e for e in expressions), (
+            f"aucune expression ne lit {key} dans la carte")
+    assert any("body_2" in e for e in expressions), (
+        "la liste des buckets n'est pas lue : la carte seule ne dit pas que "
+        "l'API des buckets est ouverte")
+
+    smap = (200, AISTORE_SMAP_BODY)
+    for first, second, why in (
+            (smap, (200, AISTORE_BUCKETS_BODY), "les deux corps relevés"),
+            (smap, (200, AISTORE_BUCKETS_EMPTY_BODY), "un cluster sans "
+                                                      "bucket"),
+            ((200, AISTORE_SMAP_STARTING_BODY),
+             (200, AISTORE_BUCKETS_EMPTY_BODY), "un cluster qui démarre"),
+            ((200, AISTORE_SMAP_REINDENTED_BODY),
+             (200, AISTORE_BUCKETS_REINDENTED_BODY), "les documents "
+                                                     "réindentés"),
+            ((203, AISTORE_SMAP_BODY), (203, AISTORE_BUCKETS_BODY),
+             "les corps relayés sous un autre statut")):
+        assert aistore_fires(first, second), (
+            f"le template ne reconnaît pas {why}")
+
+    refused_smap = (401, AISTORE_TOKEN_REQUIRED_SMAP_BODY)
+    refused_buckets = (401, AISTORE_TOKEN_REQUIRED_BUCKETS_BODY)
+    for first, second, why in (
+            (refused_smap, refused_buckets, "une passerelle qui exige un "
+                                            "jeton"),
+            (smap, refused_buckets, "une liste des buckets refusée"),
+            (refused_smap, (200, AISTORE_BUCKETS_BODY), "une carte refusée"),
+            ((200, AISTORE_SMAP_NUMERIC_VERSION_BODY),
+             (200, AISTORE_BUCKETS_BODY), "une version en nombre"),
+            ((200, AISTORE_SMAP_NO_PRIMARY_BODY), (200, AISTORE_BUCKETS_BODY),
+             "une carte sans proxy_si"),
+            ((200, AISTORE_SMAP_NO_TMAP_BODY), (200, AISTORE_BUCKETS_BODY),
+             "une carte sans tmap"),
+            ((200, AISTORE_SMAP_COMPOSITE_BODY), (200, AISTORE_BUCKETS_BODY),
+             "une supervision qui recopie la carte"),
+            ((200, AISTORE_SMAP_QUOTED_IN_HTML_BODY),
+             (200, AISTORE_BUCKETS_BODY), "une page HTML qui cite la carte"),
+            (smap, (200, AISTORE_BUCKETS_NULL_BODY), "« null » pour liste"),
+            (smap, (200, AISTORE_FOREIGN_ARRAY_BODY), "un tableau étranger"),
+            (smap, (200, "{}"), "un objet pour liste"),
+            (smap, (200, ""), "une liste vide de tout corps"),
+            (smap, smap, "la carte servie sur les deux routes"),
+            ((200, AISTORE_BUCKETS_BODY), (200, AISTORE_BUCKETS_BODY),
+             "la liste servie sur les deux routes"),
+            ((400, AISTORE_TARGET_CLUSTER_BODY),
+             (200, AISTORE_BUCKETS_BODY), "le port d'un target"),
+            ((400, AISTORE_TARGET_CLUSTER_BODY),
+             (403, AISTORE_TARGET_DENIED_BODY), "un target sous "
+                                                "authentification"),
+            ((400, AISTORE_BAD_URI_BODY), (400, AISTORE_BAD_URI_BODY),
+             "le refus d'une URI inconnue"),
+            ((200, "{}"), (200, "[]"), "un objet vide et un tableau vide"),
+            ((200, ""), (200, ""), "deux corps vides")):
+        assert not aistore_fires(first, second), (
+            f"le template conclut sur {why}")
+
+
+def test_aistore_extractors_stay_on_the_response_they_describe():
+    extractors = {e.get("name"): e
+                  for e in aistore_block().get("extractors") or []}
+    assert sorted(extractors) == ["buckets", "cluster_uuid"]
+    assert extractors["cluster_uuid"].get("part") == "body_1", (
+        "l'identifiant du cluster se lit dans la carte")
+    assert extractors["buckets"].get("part") == "body_2", (
+        "le nom des buckets se lit dans la liste")
+    for extractor in extractors.values():
+        assert extractor.get("type") == "json"
+        assert not extractor.get("internal")
+
+
+@pytest.mark.skipif(shutil.which("nuclei") is None, reason="nuclei absent")
+def test_aistore_matcher_compiles_and_fires_against_a_live_server():
+    """
+    `aistore_fires` rejoue le matcher en Python : seul un scan contre un vrai
+    serveur dit que le lexer de nuclei lit les motifs pareil, que le moteur
+    n'émet que les deux GET — sans corps, sans cookie ni autorisation —, que
+    les extracteurs rendent l'identifiant du cluster et le nom des buckets, et
+    qu'aucun autre template du pack ne déclenche sur un serveur qui rend,
+    comme la passerelle, 400 « invalid request URI » partout ailleurs. Le
+    template et le pack entier ont aussi été lancés le 2026-12-08 contre les
+    deux instances elles-mêmes : seul ce template conclut sur la passerelle
+    sans authentification, rien ne conclut sur la passerelle qui exige un
+    jeton ni sur le port public des targets.
+    """
+    def scan(smap, buckets, templates=AISTORE_TEMPLATE):
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                length = int(self.headers.get("content-length") or 0)
+                if length:
+                    self.rfile.read(length)
+                seen.append((self.command, self.path, length,
+                             self.headers.get("Cookie"),
+                             self.headers.get("Authorization")))
+                if self.command == "GET" and self.path == AISTORE_SMAP_ROUTE:
+                    self.reply(*smap)
+                elif (self.command == "GET"
+                      and self.path == AISTORE_BUCKETS_ROUTE):
+                    self.reply(*buckets)
+                else:
+                    route = self.path.split("?")[0]
+                    self.reply(400, json.dumps({
+                        "message": "invalid request URI: '%s %s' from "
+                                   "127.0.0.1:1" % (self.command, self.path),
+                        "method": self.command, "url_path": route,
+                        "remote_addr": "127.0.0.1:1", "caller": "",
+                        "node": "p[FHIp48730]", "status": 400},
+                        separators=(",", ":")))
+
+            do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = do_GET
+            do_OPTIONS = do_GET
+
+            def reply(self, code, body):
+                data = body.encode()
+                self.send_response_only(code)
+                self.send_header(
+                    "content-type", "application/json; charset=utf-8"
+                    if code == 200 else "application/json")
+                self.send_header("content-length", str(len(data)))
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+
+        class Server(http.server.ThreadingHTTPServer):
+            # Le constat tient à deux requêtes : une connexion refusée sur
+            # l'une suffit à le perdre. Sous le pack entier, nuclei en ouvre
+            # plus à la fois que la file d'attente par défaut (5) n'en garde
+            # — relevé : « connection reset by peer » —, d'où un fil par
+            # connexion et une file plus large.
+            request_queue_size = 128
+            daemon_threads = True
+
+        server = Server(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            r = subprocess.run(
+                ["nuclei", "-t", templates,
+                 "-u", "http://127.0.0.1:%d" % server.server_port,
+                 "-duc", "-auth=false", "-jsonl", "-silent", "-omit-raw"],
+                capture_output=True, text=True, timeout=180,
+                stdin=subprocess.DEVNULL,
+            )
+        finally:
+            server.shutdown()
+        assert r.returncode == 0, r.stdout + r.stderr
+        lines = [json.loads(line) for line in r.stdout.splitlines()
+                 if line.strip()]
+        return seen, [(item.get("template-id"), item.get("matcher-name"),
+                       sorted(item.get("extracted-results") or []))
+                      for item in lines]
+
+    seen, hits = scan((200, AISTORE_SMAP_BODY), (200, AISTORE_BUCKETS_BODY))
+    assert sorted(seen) == sorted([
+        ("GET", AISTORE_SMAP_ROUTE, 0, None, None),
+        ("GET", AISTORE_BUCKETS_ROUTE, 0, None, None)]), (
+        f"deux GET sans corps, sans cookie ni autorisation — {seen}")
+    assert hits == [("aistore-cluster-map-exposed", "aistore-cluster-map",
+                     sorted(["bfoIaMalB2s", "imagenet-train",
+                             "llm-corpus"]))], hits
+
+    _, hits = scan((200, AISTORE_SMAP_STARTING_BODY),
+                   (200, AISTORE_BUCKETS_EMPTY_BODY))
+    assert hits == [("aistore-cluster-map-exposed", "aistore-cluster-map",
+                     [])], hits
+
+    _, hits = scan((200, AISTORE_SMAP_REINDENTED_BODY),
+                   (200, AISTORE_BUCKETS_REINDENTED_BODY))
+    assert [name for _, name, _ in hits] == ["aistore-cluster-map"], hits
+
+    for smap, buckets in (
+            ((401, AISTORE_TOKEN_REQUIRED_SMAP_BODY),
+             (401, AISTORE_TOKEN_REQUIRED_BUCKETS_BODY)),
+            ((200, AISTORE_SMAP_BODY),
+             (401, AISTORE_TOKEN_REQUIRED_BUCKETS_BODY)),
+            ((200, AISTORE_SMAP_BODY), (200, AISTORE_BUCKETS_NULL_BODY)),
+            ((200, AISTORE_SMAP_COMPOSITE_BODY), (200, AISTORE_BUCKETS_BODY)),
+            ((200, AISTORE_SMAP_NUMERIC_VERSION_BODY),
+             (200, AISTORE_BUCKETS_BODY)),
+            ((400, AISTORE_TARGET_CLUSTER_BODY),
+             (403, AISTORE_TARGET_DENIED_BODY))):
+        seen, hits = scan(smap, buckets)
+        assert hits == [], (smap[0], buckets[0], hits)
+        assert not any(command != "GET" or length
+                       for command, _, length, _, _ in seen), seen
+
+    # Le pack entier contre le même serveur : seul ce template conclut.
+    _, hits = scan((200, AISTORE_SMAP_BODY), (200, AISTORE_BUCKETS_BODY),
+                   templates=TEMPLATES_DIR)
+    assert [template for template, _, _ in hits] == [
+        "aistore-cluster-map-exposed"], hits

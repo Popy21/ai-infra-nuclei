@@ -29,7 +29,7 @@ est ouvert.
 amont.
 
 <!-- couverture -->
-177 templates, 174 produits.
+178 templates, 175 produits.
 
 | Produit | Template | Sévérité |
 | --- | --- | --- |
@@ -39,6 +39,7 @@ amont.
 | ai-toolkit | [`ai-toolkit-ui-exposed`](templates/exposure/ai-toolkit-ui-exposed.yaml) | high |
 | aim | [`aim-tracking-server-exposed`](templates/exposure/aim-tracking-server-exposed.yaml) | medium |
 | aio-sandbox | [`aio-sandbox-context-exposed`](templates/exposure/aio-sandbox-context-exposed.yaml) | critical |
+| aistore | [`aistore-cluster-map-exposed`](templates/exposure/aistore-cluster-map-exposed.yaml) | high |
 | anythingllm | [`anythingllm-exposed`](templates/exposure/anythingllm-exposed.yaml) | high |
 | aphrodite-engine | [`aphrodite-engine-exposed`](templates/exposure/aphrodite-engine-exposed.yaml) | high |
 | argilla-server | [`argilla-status-exposed`](templates/exposure/argilla-status-exposed.yaml) | low |

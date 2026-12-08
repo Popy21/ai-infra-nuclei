@@ -1,0 +1,201 @@
+id: aistore-cluster-map-exposed
+
+info:
+  name: NVIDIA AIStore - Unauthenticated Cluster Map and Bucket Listing
+  author: popy21
+  severity: high
+  description: |
+    AIStore (NVIDIA/aistore, « AIStore: scalable storage for AI applications »,
+    1 984 étoiles, licence MIT, dépôt non archivé, dernier envoi le 2026-12-08 ;
+    release 5.2, tag v1.5.2, marquée « Latest » le 2026-11-01) est le stockage
+    objet en grappe de NVIDIA pour les charges d'IA : des passerelles (proxies)
+    reçoivent les clients et les redirigent vers les nœuds de stockage
+    (targets), qui portent les buckets — les jeux de données d'entraînement.
+    Deux lectures, sur la passerelle. GET /v1/cluster?what=smap rend la carte
+    du cluster. docs/http_api.md la documente dans la table « Querying
+    information » (« curl -X GET http://G/v1/cluster?what=smap » et « curl -X
+    GET http://G/v1/daemon?what=smap ») ; core/meta/smap.go en fixe la forme,
+    « Smap struct » aux tags json « ext,omitempty », « pmap », « proxy_si »,
+    « tmap », « uuid », « creation_time » et « version,string » — la version
+    est donc une chaîne. Chaque nœud y est un Snode : « public_net »,
+    « intra_data_net » et « intra_control_net », chacun avec « node_ip_addr »,
+    « daemon_port » et « direct_url », puis « daemon_type » et « daemon_id ».
+    GET /v1/buckets?provider=ais rend la liste des buckets : httpbckget() lit
+    une requête sans corps comme l'action « list » (« "easy URL" request »),
+    bgetBuckets() passe par checkAccess(w, r, nil, apc.AceListBuckets), puis
+    listBuckets() sert le fournisseur « ais » depuis la BMD que la passerelle
+    tient en mémoire (« if qbck.IsAIS() { bcks := bmd.Select(…) ») sans
+    solliciter aucun target ni aucun backend cloud.
+    L'absence d'authentification est le défaut du produit. docs/authn.md :
+    « By default, the AIStore deployment does not launch the AuthN server », et
+    l'accès par jeton y est une activation explicite, « ais config cluster
+    auth.client_auth_required true » (champ « ClientAuthRequired bool »,
+    json « client_auth_required », dans cmn/config.go). Tant qu'il est faux,
+    access() dans ais/prxauth.go rend nil pour toute requête qui ne vise pas un
+    bucket : « if !cmn.Rom.ClientAuthRequired() { if bck == nil || bck.Props ==
+    nil { return nil } ».
+    La carte ne reste pas publique quand l'authentification est activée :
+    httpcluget() et _dae() appellent tous deux checkAccess(w, r, nil,
+    apc.AceShowCluster) sur le réseau public — lu aussi dans les tags v1.3.28,
+    v1.4.0 et v1.5.0. Les deux lectures ensemble disent donc que la passerelle
+    sert à un anonyme ce qu'un jeton devrait garder.
+    Relevé sur deux instances réelles : aisnode compilé depuis le tag v1.5.2
+    (commit 38dfeb3, « go build -tags=mono », Go 1.27.4), un proxy et un target
+    sur 127.0.0.1, configurations écrites par deploy/dev/local/aisnode_config.sh.
+    Sans authentification (proxy 48730, target 48731), sans aucun en-tête :
+    GET /v1/cluster?what=smap rend 200, content-type: application/json;
+    charset=utf-8, 1542 octets, un document qui s'ouvre sur "pmap" et se ferme
+    sur "uuid":"bfoIaMalB2s","creation_time":"2026-12-08 13:17:01",
+    "version":"4"} ; GET /v1/daemon?what=smap rend le même, octet pour octet.
+    Quelques secondes après le lancement, le même appel rendait "uuid":"",
+    "creation_time":"","version":"2" : la carte existe avant que le cluster
+    ait son identifiant. GET /v1/buckets?provider=ais rend [] suivi d'un saut
+    de ligne sur un cluster sans bucket ; après la création de deux buckets
+    sur la réplique, 152 octets,
+    [{"name":"imagenet-train","provider":"ais","namespace":{"uuid":"",
+    "name":""}},{"name":"llm-corpus", …}]. La forme documentée — GET
+    /v1/buckets/ avec le corps {"action": "list"} — rend le même tableau, mais
+    null sur le cluster vide : sans fournisseur la passerelle délègue à un
+    target, qui interroge aussi les backends distants. Avec
+    « "auth": {"signature": {"method": "HMAC"}, "client_auth_required": true} »
+    (proxy 48760), les trois lectures rendent 401, content-type:
+    application/json, {"message":"token required","method":"GET",
+    "url_path":"/v1/cluster", …,"node":"p[BjQp48760]","status":401}, et un
+    jeton invalide 401 « invalid token from header "Authorization" ».
+    Le port d'un target n'est pas ce que ce template lit : il rend 400
+    « invalid request URI » sur /v1/cluster et, authentification activée, 403
+    « direct target access denied » sur /v1/daemon et /v1/buckets. La
+    passerelle du Local Playground écoute sur http://localhost:8080
+    (docs/http_api.md) ; les exemples de docs/bucket.md et docs/aisloader.md
+    joignent leurs clusters sur 51080.
+    Limites. Le constat est celui de deux GET : la création, l'écriture et la
+    suppression ne sont jamais tentées par le template — elles sont lues dans
+    le code et, pour la création, relevées sur la réplique seulement. Un
+    intermédiaire qui authentifierait les écritures en laissant passer ces
+    deux lectures donnerait un constat de lecture seule. Les versions
+    antérieures à v1.5.2 sont lues dans le code des tags, non relevées.
+  impact: |
+    Un appelant anonyme obtient la carte complète du cluster : l'identifiant
+    de chaque proxy et de chaque target, leurs adresses et leurs ports sur les
+    trois réseaux — public, données intra-cluster et contrôle intra-cluster —,
+    le proxy primaire, l'UUID du cluster et la version de la carte. C'est le
+    plan d'adressage interne du stockage, y compris des réseaux qui ne sont
+    pas censés être joints de l'extérieur.
+    Il obtient aussi le nom de tous les buckets, donc des jeux de données de
+    l'organisation. La même passerelle, sous le même réglage, sert le reste
+    de l'API sans identité : access() ne réclame aucun jeton tant que
+    client_auth_required est faux et, pour un bucket, son commentaire dit
+    « With Auth disabled, always allow read-only access, PATCH, and ACL » —
+    l'écriture ne dépend plus que des propriétés d'accès du bucket
+    (bck.Allow). Lister et lire les objets (GET
+    /v1/objects/<bucket>/<objet>), créer un bucket (POST /v1/buckets/<nom>
+    avec {"action": "create-bck"} — rendu 200 sur la réplique, sans en-tête)
+    ou en détruire un ({"action": "destroy-bck"}) relèvent de la même porte :
+    vol, empoisonnement ou destruction de données d'entraînement. _dae()
+    demande apc.AceAdmin pour POST et PUT /v1/daemon par le même
+    checkAccess(), donc sans effet sous ce réglage.
+    La détection, elle, ne modifie rien : deux GET, dont aucun ne quitte la
+    passerelle.
+  remediation: |
+    Activer l'accès par jeton : déployer le serveur AuthN (docs/authn.md,
+    « How to Enable AuthN Server After Deployment »), puis « ais config
+    cluster auth.client_auth_required true » — la section « auth » de la
+    configuration du cluster porte alors la signature attendue (HMAC, RSA ou
+    émetteurs OIDC) et « client_auth_required »: true. Vérifier ensuite que
+    GET /v1/cluster?what=smap et GET /v1/buckets?provider=ais rendent 401
+    « token required » sans jeton.
+    Ne pas publier la passerelle (8080 en Local Playground, 51080 dans les
+    exemples de la documentation) ni les ports publics des targets sur une
+    interface non maîtrisée : les garder sur le réseau du cluster de calcul,
+    derrière un pare-feu ou une NetworkPolicy, et servir en HTTPS.
+    Après une exposition, relire les journaux des proxies et des targets, la
+    liste des buckets et leurs propriétés pour y repérer créations,
+    suppressions ou écritures inattendues, et tenir pour connus de tiers le
+    plan d'adressage du cluster et le nom des jeux de données.
+  reference:
+    - https://github.com/NVIDIA/aistore
+    - https://github.com/NVIDIA/aistore/blob/v1.5.2/docs/http_api.md
+    - https://github.com/NVIDIA/aistore/blob/v1.5.2/docs/authn.md
+    - https://github.com/NVIDIA/aistore/blob/v1.5.2/core/meta/smap.go
+    - https://github.com/NVIDIA/aistore/blob/v1.5.2/ais/prxauth.go
+    - https://github.com/NVIDIA/aistore/blob/v1.5.2/ais/prxclu.go
+    - https://github.com/NVIDIA/aistore/blob/v1.5.2/ais/proxy.go
+    - https://github.com/NVIDIA/aistore/blob/v1.5.2/cmn/config.go
+  metadata:
+    max-request: 2
+    vendor: nvidia
+    product: aistore
+  tags: ai,ml,aistore,nvidia,object-storage,datasets,cluster,exposure,unauth,misconfig
+
+http:
+  # Deux lectures, toutes deux servies par la passerelle depuis sa mémoire :
+  # la carte du cluster (owner.smap) et la liste des buckets du fournisseur
+  # « ais » (bmd.Select). Aucune ne sollicite un target, aucune n'interroge un
+  # backend cloud : c'est pour cela que la seconde porte « provider=ais » —
+  # sans lui, listBuckets() délègue à un target tiré au hasard, qui énumère
+  # aussi les backends distants.
+  #
+  # En lecture seule, et strictement : ni corps ni en-tête. La même passerelle
+  # sert POST /v1/buckets/<nom> (« create-bck ») et DELETE (« destroy-bck ») :
+  # c'est l'abus que le constat signale, pas ce qu'un scanner a le droit de
+  # faire pour l'établir.
+  #
+  # /v1/cluster plutôt que /v1/daemon : les deux rendent la même carte sur une
+  # passerelle, mais un target sert aussi /v1/daemon et pas /v1/cluster. Le
+  # constat se pose ainsi une fois, sur la passerelle, et non sur chaque nœud.
+  - method: GET
+    path:
+      - "{{BaseURL}}/v1/cluster?what=smap"
+      - "{{BaseURL}}/v1/buckets?provider=ais"
+
+    req-condition: true
+
+    matchers:
+      # Le code HTTP n'entre dans aucune expression : ce sont les deux corps
+      # qui séparent. Authentification activée, les deux routes rendent un
+      # objet {"message":"token required", …,"status":401} — ni carte, ni
+      # tableau.
+      - type: dsl
+        name: aistore-cluster-map
+        condition: and
+        dsl:
+          # La carte s'ouvre sur « pmap » — premier champ sérialisé de Smap,
+          # « ext » étant omitempty et jamais affecté dans ais/ — et sa
+          # première entrée est un Snode, qui s'ouvre sur « public_net » et
+          # « node_ip_addr ». L'ancrage au début écarte la supervision qui
+          # recopie la carte sous une clé à elle et la page qui la cite.
+          - 'regex("^\\{\\s*\"pmap\"\\s*:\\s*\\{\\s*\"[^\"]+\"\\s*:\\s*\\{\\s*\"public_net\"\\s*:\\s*\\{\\s*\"node_ip_addr\"\\s*:\\s*\"", trim_space(body_1))'
+
+          # Le proxy primaire, sous la clé propre au produit, lui aussi un
+          # Snode ; puis la table des targets, qui peut être vide tant
+          # qu'aucun n'a rejoint.
+          - 'regex("\\}\\s*,\\s*\"proxy_si\"\\s*:\\s*\\{\\s*\"public_net\"\\s*:\\s*\\{\\s*\"node_ip_addr\"\\s*:\\s*\"", body_1)'
+
+          - 'regex("\\}\\s*,\\s*\"tmap\"\\s*:\\s*\\{", body_1)'
+
+          # La fin du document : uuid, creation_time, puis la version en
+          # chaîne (« version,string »). uuid et creation_time sont vides tant
+          # que le cluster n'a pas fini de démarrer — relevé —, donc [^\"]*.
+          - 'regex("\\}\\s*,\\s*\"uuid\"\\s*:\\s*\"[^\"]*\"\\s*,\\s*\"creation_time\"\\s*:\\s*\"[^\"]*\"\\s*,\\s*\"version\"\\s*:\\s*\"[0-9]+\"\\s*\\}$", trim_space(body_1))'
+
+          # La liste des buckets, accordée : un tableau, vide sur un cluster
+          # neuf, sinon fait d'objets qui s'ouvrent sur « name » puis
+          # « provider » et se ferment sur l'espace de noms.
+          - 'regex("^\\[\\s*(?:\\{\\s*\"name\"\\s*:\\s*\"[^\"]+\"\\s*,\\s*\"provider\"\\s*:\\s*\"[a-z0-9]+\"\\s*,\\s*\"namespace\"\\s*:\\s*\\{[\\s\\S]*\\}\\s*\\})?\\s*\\]$", trim_space(body_2))'
+
+    extractors:
+      # L'identifiant du cluster : il dit de quel cluster on parle quand
+      # plusieurs passerelles du même sont exposées. Vide — donc absent du
+      # rapport — pendant le démarrage.
+      - type: json
+        name: cluster_uuid
+        part: body_1
+        json:
+          - '.uuid | strings | select(length > 0)'
+
+      # Le nom des buckets que l'appelant anonyme énumère : la donnée exposée.
+      - type: json
+        name: buckets
+        part: body_2
+        json:
+          - '.[] | .name | strings'
