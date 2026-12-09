@@ -1,0 +1,199 @@
+id: gpustack-metrics-exposed
+
+info:
+  name: GPUStack - Unauthenticated Metrics Exporter Exposure
+  author: popy21
+  severity: medium
+  description: |
+    GPUStack (gpustack/gpustack) est le plan de contrôle d'un parc GPU : un
+    serveur tient les clusters, les workers et les modèles déployés, chaque
+    worker lance les moteurs d'inférence. L'interface et l'API vivent sur le
+    port 80 ; les métriques, elles, sortent par deux applications FastAPI
+    distinctes, sur leurs propres ports, et ne réclament aucune identité.
+    Le serveur lance « GPUStack Metrics Exporter » (gpustack/exporter/
+    exporter.py) : uvicorn sur host="0.0.0.0", port « metrics_port », 10161 par
+    défaut (gpustack/config/config.py), actif sauf « --disable-metrics ». Il
+    sert GET /metrics, GET /metrics/targets et GET /metrics/proxy-targets.
+    Chaque worker lance « GPUStack Worker Metrics Exporter » (gpustack/worker/
+    exporter.py) : même écoute sur 0.0.0.0, port « worker_metrics_port », 10151
+    par défaut (gpustack/schemas/config.py), actif sauf
+    « --disable-worker-metrics ». Il sert GET /metrics et GET /metrics/raw.
+    Aucune de ces routes ne porte de contrôle d'identité : les deux fichiers
+    n'importent ni dépendance d'authentification ni intergiciel, et la seule
+    dépendance des routes du serveur est « session: SessionDep », une session
+    de base de données. Ce n'est pas un réglage oublié : la référence de la
+    commande « start » ne connaît pour ces exportateurs que leur port et leur
+    arrêt.
+    Ce qui décide de l'exposition est donc la publication du port. Côté
+    serveur, la commande du démarrage rapide ne publie que « -p 80:80 », mais
+    le fichier docker-compose.external-observability.yaml de l'amont publie
+    « 10161:10161 » sur toutes les interfaces de l'hôte. Côté worker, la
+    commande d'enrôlement documentée lance le conteneur en « --network=host » :
+    le port 10151 s'ouvre alors directement sur l'hôte. D'après la
+    documentation, un worker en mode « tunnel » n'est joignable qu'à travers le
+    proxy du serveur (port 30079), « which authenticates every request it
+    relays ».
+    Toutes les séries du produit portent le préfixe « gpustack: », posé par
+    metric_name() (gpustack/utils/name.py), et prometheus_client rend les
+    étiquettes triées par nom. Une sortie réelle du serveur est collée dans
+    l'issue 5902 de l'amont (« wget -qO- http://10.42.0.24:10161/metrics ») :
+    « gpustack:cluster_status{cluster_id="2",cluster_name="Docker",state="ready"} »
+    et « gpustack:worker_status{cluster_id="1",cluster_name="CPU",state="ready",worker_id="3",worker_name="server0001"} ».
+    Les mêmes fichiers amont, lancés en réplique sur des objets factices,
+    rendent ces lignes à l'identique, et côté worker (valeurs de la réplique) :
+    « gpustack:worker_node_gpu_utilization_rate{gpu_chip_index="0",gpu_index="0",gpu_name="NVIDIA GeForce RTX 4090",instance="10.42.3.138",worker_id="3",worker_name="server0001"} 17.0 ».
+  impact: |
+    L'exportateur du serveur livre l'inventaire du parc à un appelant anonyme :
+    chaque cluster avec son nom, son fournisseur et son état
+    (gpustack:cluster_info, gpustack:cluster_status), chaque worker avec son
+    nom, son état et ses étiquettes (gpustack:worker_info,
+    gpustack:worker_status), chaque modèle déployé avec son moteur, sa version
+    et le dépôt dont il vient (gpustack:model_info — la sortie de l'issue 5902
+    porte runtime="llama.cpp", source="model_scope" et
+    source_key="unsloth/Qwen3.5-0.8B-GGUF"), le nombre d'instances voulues et
+    en service, puis l'état, le worker hôte et le compteur de redémarrages de
+    chaque instance (gpustack:model_instance_status,
+    gpustack:model_instance_restart_count).
+    Sur le même port, GET /metrics/targets rend la liste de découverte destinée
+    à Prometheus : pour chaque cluster, l'adresse annoncée et le port de
+    métriques de chaque worker prêt, sous la forme « <adresse>:10151 ». C'est
+    le plan d'adressage interne du parc, et la liste des prochains ports à
+    lire.
+    L'exportateur d'un worker livre la machine : système et noyau avec leur
+    version (gpustack:worker_node_os_info, gpustack:worker_node_kernel_info),
+    processeurs, mémoire, points de montage et leur remplissage, puis chaque
+    GPU par indice et par modèle avec son utilisation, sa température, sa
+    puissance et sa mémoire occupée (gpustack:worker_node_gpu_*,
+    gpustack:worker_node_gram_*). Quand un modèle est en service s'y ajoutent
+    les séries d'exécution que la documentation liste —
+    gpustack:num_requests_running, gpustack:prompt_tokens,
+    gpustack:time_to_first_token_seconds… —, soit la charge d'inférence.
+    Rien de cela n'est attribuable : les deux serveurs sont lancés avec
+    « access_log=False » et ne réclament aucune identité.
+  remediation: |
+    Les exportateurs n'ont ni authentification ni TLS à activer : la fermeture
+    se fait par la publication du port et par le réseau.
+    Côté serveur, ne publier 10161 qu'au collecteur. Dans un fichier Compose,
+    remplacer « 10161:10161 » par une liaison restreinte (« 127.0.0.1:10161:10161 »
+    ou l'adresse du réseau de supervision), ou retirer la ligne quand le
+    collecteur joint le serveur par le réseau Compose. Ne pas lancer le serveur
+    en réseau d'hôte sans filtrer ce port.
+    Côté worker, le conteneur tourne en « --network=host » : filtrer 10151 au
+    pare-feu de l'hôte ou au groupe de sécurité, en n'admettant que le
+    collecteur Prometheus. Pour un worker placé derrière un pare-feu ou un NAT,
+    le mode « --proxy-mode tunnel » fait passer la collecte par le proxy du
+    serveur, qui authentifie chaque requête relayée par une clé d'API.
+    Changer « --metrics-port » ou « --worker-metrics-port » déplace le port
+    sans le protéger. Si les métriques ne sont pas collectées,
+    « --disable-metrics » et « --disable-worker-metrics » arrêtent les
+    exportateurs.
+    Vérifier depuis l'extérieur du périmètre, sans en-tête : « curl -s
+    http://<hôte>:10161/metrics » et « curl -s http://<worker>:10151/metrics »
+    ne doivent plus rendre de ligne commençant par « gpustack: ».
+    Après une exposition, tenir pour lus les noms des clusters, des workers et
+    des modèles, les modèles de GPU et les adresses internes des workers
+    pendant toute la fenêtre ; la chercher dans les journaux du pare-feu ou de
+    l'équilibreur, les exportateurs ne journalisant aucun accès.
+  reference:
+    - https://github.com/gpustack/gpustack
+    - https://github.com/gpustack/gpustack/blob/main/gpustack/exporter/exporter.py
+    - https://github.com/gpustack/gpustack/blob/main/gpustack/worker/exporter.py
+    - https://github.com/gpustack/gpustack/blob/main/gpustack/utils/name.py
+    - https://github.com/gpustack/gpustack/blob/main/gpustack/config/config.py
+    - https://github.com/gpustack/gpustack/blob/main/gpustack/schemas/config.py
+    - https://github.com/gpustack/gpustack/blob/main/gpustack/server/server.py
+    - https://github.com/gpustack/gpustack/blob/main/docker-compose/docker-compose.external-observability.yaml
+    - https://github.com/gpustack/gpustack/blob/main/docs/quickstart.md
+    - https://github.com/gpustack/gpustack/blob/main/docs/cli-reference/start.md
+    - https://github.com/gpustack/gpustack/issues/5902
+    - https://docs.gpustack.ai/latest/user-guide/observability/
+    - https://docs.gpustack.ai/latest/installation/requirements/
+  metadata:
+    max-request: 1
+    vendor: gpustack
+    product: gpustack
+  tags: ai,ml,llm,gpu,gpustack,telemetry,prometheus,exposure,unauth,misconfig
+
+http:
+  # Une lecture, celle de la route d'exposition. L'exportateur du serveur et
+  # celui d'un worker répondent sur le même chemin et se lisent donc par la
+  # même requête, chacun sur son port — 10161 et 10151 par défaut.
+  #
+  # GET /metrics/targets n'est pas interrogé : la liste des adresses des
+  # workers fait partie de l'impact, pas de la preuve, et la recopier dans un
+  # rapport de scrutation reviendrait à publier une seconde fois ce que le
+  # constat reproche à la cible de publier. /metrics/raw relaie les séries
+  # brutes des moteurs d'inférence : il est vide tant qu'aucun modèle ne
+  # tourne.
+  - method: GET
+    path:
+      - "{{BaseURL}}/metrics"
+
+    # Deux exportateurs, un matcher chacun, et il suffit que l'un réponde.
+    # Aucun des deux ne porte de nom : sous « or », nuclei écrit une ligne de
+    # résultat par matcher nommé. Le statut HTTP n'est lu nulle part.
+    matchers-condition: or
+    matchers:
+      # L'exportateur du serveur.
+      - type: dsl
+        condition: and
+        dsl:
+          # Une ligne d'échantillon de gpustack:cluster_status, ancrée en début
+          # de ligne — une citation dans une règle d'alerte, une requête PromQL
+          # ou une page de documentation ne commence rien. cluster_id et
+          # cluster_name ouvrent l'accolade parce que prometheus_client trie
+          # les étiquettes par nom ; c'est l'écriture de la sortie réelle de
+          # l'issue 5902.
+          - 'regex("(?m)^gpustack:cluster_status\\{cluster_id=\"[^\"\\n]+\",cluster_name=\"", body)'
+
+          # La seconde famille, conjointe : gpustack:worker_status, lue sur sa
+          # déclaration. Le collecteur la déclare à chaque scrutation, même
+          # quand aucun worker n'est encore enrôlé — le serveur publie alors
+          # déjà ses clusters et sa liste de découverte, et le port est ouvert
+          # pour la suite. Un corps qui ne porterait que cluster_status n'est
+          # pas l'exportateur.
+          - 'regex("(?m)^# TYPE gpustack:worker_status gauge\\r?$", body)'
+
+          # Pas une copie republiée. Une fédération Prometheus, un Pushgateway
+          # ou un collecteur OpenTelemetry ajoutent job et instance, que le
+          # serveur ne pose sur aucune série de cluster ; la copie porte les
+          # mêmes noms, mais ce n'est pas GPUStack qui répond.
+          - '!regex("(?m)^gpustack:cluster_status\\{(?:[^\\n]*,)?(?:job|instance)=\"", body)'
+
+      # L'exportateur d'un worker.
+      - type: dsl
+        condition: and
+        dsl:
+          # Une série gpustack:worker_node_… jointe à worker_name. Le worker
+          # pose worker_id, worker_name et instance sur toutes ses séries de
+          # nœud ; le tri par nom place worker_id et worker_name en fin
+          # d'accolade, derrière les étiquettes de GPU (gpu_chip_index,
+          # gpu_index, gpu_name), instance et mountpoint. Le nom du worker
+          # n'est jamais vide.
+          - 'regex("(?m)^gpustack:worker_node_[a-z0-9_]+\\{(?:[^\\n]*,)?worker_id=\"[^\"\\n]*\",worker_name=\"[^\"\\n]+\"", body)'
+
+          # Les métadonnées de famille que le format d'exposition impose : le
+          # corps est une scrutation rendue, pas une ligne recopiée.
+          - 'regex("(?m)^# TYPE gpustack:worker_node_[a-z0-9_]+ gauge\\r?$", body)'
+
+          # Même garde, sur job seul : « instance » est ici une étiquette du
+          # produit — l'adresse du worker —, pas la marque d'un relais.
+          - '!regex("(?m)^gpustack:worker_node_[a-z0-9_]+\\{(?:[^\\n]*,)?job=\"", body)'
+
+    extractors:
+      # Un seul extracteur, donc une seule ligne de résultat par instance ; le
+      # groupe 1 garde la paire entière, et nuclei déduplique.
+      #
+      #   provider   le fournisseur de chaque cluster, côté serveur — rendu
+      #              « ClusterProvider.Docker », tel que le produit l'écrit.
+      #   gpu_name   le modèle des cartes, côté worker.
+      #
+      # Aucune ne conditionne le constat. Les noms des clusters, des workers et
+      # des modèles ne sont pas extraits, ni les adresses : ce sont eux qui
+      # font la sévérité, et le rapport n'a pas à les recopier.
+      - type: regex
+        name: inventory
+        group: 1
+        regex:
+          - '(?m)^gpustack:cluster_info\{(?:[^\n]*,)?(provider="[^"\n]+")'
+          - '(?m)^gpustack:worker_node_gpu_info\{(?:[^\n]*,)?(gpu_name="[^"\n]+")'

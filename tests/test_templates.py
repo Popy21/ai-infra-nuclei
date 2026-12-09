@@ -64574,3 +64574,565 @@ def test_aistore_matcher_compiles_and_fires_against_a_live_server():
                    templates=TEMPLATES_DIR)
     assert [template for template, _, _ in hits] == [
         "aistore-cluster-map-exposed"], hits
+
+
+# --------------------------------------------------------------------------
+# GPUStack (gpustack/gpustack) : le plan de contrôle d'un parc GPU. Le serveur
+# (:10161) et chaque worker (:10151) servent GET /metrics par une application
+# FastAPI à part, sur 0.0.0.0, sans aucun contrôle d'identité.
+#
+# Ce que cette section amarre, et qui ne se devine pas :
+#
+#   - le préfixe « gpustack: », avec ses deux-points, posé par metric_name()
+#     (gpustack/utils/name.py) ;
+#   - l'ordre des étiquettes : prometheus_client les trie par nom, donc
+#     cluster_id et cluster_name ouvrent l'accolade de gpustack:cluster_status
+#     et worker_id, worker_name ferment celle des séries d'un worker. Les
+#     lignes du serveur sont celles d'une instance réelle (issue 5902 de
+#     l'amont, « wget -qO- http://10.42.0.24:10161/metrics ») ;
+#   - les fichiers d'exportateur de l'amont, lancés le 2026-12-09 en réplique
+#     sur des objets factices (prometheus_client 0.26.0, FastAPI 0.136.3),
+#     rendent ces lignes à l'identique — c'est de là que viennent les valeurs,
+#     les familles déclarées sans échantillon et le corps d'un worker ;
+#   - un serveur sans worker déclare quand même gpustack:worker_status ;
+#   - « instance » est une étiquette du produit côté worker (son adresse), pas
+#     la marque d'une copie republiée : seul « job » l'est.
+
+GPUSTACK_TEMPLATE = os.path.join(TEMPLATES_DIR, "exposure",
+                                 "gpustack-metrics-exposed.yaml")
+
+GPUSTACK_ROUTE = "/metrics"
+
+# Verbatim, issue 5902 : le corps est passé par « awk '{$NF="";print}' », qui
+# retire la valeur — d'où des lignes arrêtées à l'accolade.
+GPUSTACK_ISSUE_CLUSTER_STATUS = (
+    'gpustack:cluster_status{cluster_id="2",cluster_name="Docker",'
+    'state="ready"}')
+GPUSTACK_ISSUE_CLUSTER_INFO = (
+    'gpustack:cluster_info{cluster_id="1",cluster_name="CPU",'
+    'provider="ClusterProvider.Kubernetes"}')
+GPUSTACK_ISSUE_WORKER_STATUS = (
+    'gpustack:worker_status{cluster_id="1",cluster_name="CPU",state="ready",'
+    'worker_id="3",worker_name="server0001"}')
+GPUSTACK_ISSUE_WORKER_INFO = (
+    'gpustack:worker_info{arch="amd64",cluster_id="1",cluster_name="CPU",'
+    'os="linux",worker_id="3",worker_name="server0001"}')
+GPUSTACK_ISSUE_MODEL_INFO = (
+    'gpustack:model_info{cluster_id="1",cluster_name="CPU",model_id="1",'
+    'model_name="Qwen3.5-GGUF",runtime="llama.cpp",runtime_version="cpu",'
+    'source="model_scope",source_key="unsloth/Qwen3.5-0.8B-GGUF"}')
+GPUSTACK_ISSUE_INSTANCE_STATUS = (
+    'gpustack:model_instance_status{cluster_id="1",cluster_name="CPU",'
+    'model_id="1",model_instance_name="Qwen3.5-GGUF-eek97",'
+    'model_name="Qwen3.5-GGUF",state="running",worker_id="3",'
+    'worker_name="server0001"}')
+GPUSTACK_ISSUE_BUS = 'gpustack:bus_subscribers{topic="worker"}'
+
+# Verbatim, réplique : les collecteurs par défaut du registre global, que le
+# serveur rend devant ses propres familles.
+GPUSTACK_PYTHON_PRELUDE = (
+    "# HELP python_info Python platform information\n"
+    "# TYPE python_info gauge\n"
+    'python_info{implementation="CPython",major="3",minor="11",'
+    'patchlevel="14",version="3.11.14"} 1.0\n')
+
+# Les aides des familles, verbatim du code.
+GPUSTACK_HELP = {
+    "gpustack:cluster_info": "Cluster information",
+    "gpustack:cluster_status": "Cluster status",
+    "gpustack:worker_info": "Worker information",
+    "gpustack:worker_status": "Worker status",
+    "gpustack:model_info": "Model information",
+    "gpustack:model_instance_status": "Model instance status",
+    "gpustack:worker_node_os_info": "Operating system information",
+    "gpustack:worker_node_cpu_utilization_rate":
+        "Rate of CPU utilization on the worker node",
+    "gpustack:worker_node_memory_used_bytes":
+        "Memory used in bytes of the worker node",
+    "gpustack:worker_node_gpu_info": "GPU information",
+    "gpustack:worker_node_gpu_utilization_rate":
+        "Rate of GPU utilization on the worker node",
+    "gpustack:worker_node_gram_used_bytes":
+        "GPU RAM used in bytes of the worker node",
+    "gpustack:worker_node_filesystem_used_bytes":
+        "Total filesystem used in bytes of the worker node",
+}
+
+
+def gpustack_sample(family, value="1.0", /, **labels):
+    """
+    Une ligne telle que prometheus_client la rend : étiquettes triées par nom.
+    Le test des fixtures vérifie que cette aide rend, octet pour octet, les
+    lignes relevées sur l'instance réelle. La famille et la valeur ne se
+    passent que par position : « name » est une étiquette du produit, sur
+    gpustack:worker_node_os_info.
+    """
+    rendered = ",".join('%s="%s"' % (key, labels[key])
+                        for key in sorted(labels))
+    return "%s{%s} %s" % (family, rendered, value)
+
+
+def gpustack_body(entries, metadata=True, prelude=""):
+    """
+    Le corps de GET /metrics : les familles dans l'ordre où le collecteur les
+    rend, chacune précédée de ses métadonnées. Une entrée sans accolade est une
+    famille déclarée sans échantillon — ce que le produit rend pour un
+    GaugeMetricFamily resté vide. Toutes sont des « gauge » : le format texte
+    rend ainsi les familles Info.
+    """
+    families = {}
+    for entry in entries:
+        samples = families.setdefault(entry.split("{", 1)[0], [])
+        if "{" in entry:
+            samples.append(entry)
+    lines = []
+    for family, samples in families.items():
+        if metadata:
+            lines.append("# HELP %s %s" % (family,
+                                           GPUSTACK_HELP.get(family, family)))
+            lines.append("# TYPE %s gauge" % family)
+        lines.extend(samples)
+    return prelude + "\n".join(lines) + "\n"
+
+
+GPUSTACK_CPU = dict(cluster_id="1", cluster_name="CPU")
+GPUSTACK_WORKER = dict(worker_id="3", worker_name="server0001")
+GPUSTACK_NODE = dict(instance="10.42.3.138", **GPUSTACK_WORKER)
+GPUSTACK_GPU = dict(gpu_index="0", gpu_name="NVIDIA GeForce RTX 4090",
+                    gpu_chip_index="0", **GPUSTACK_NODE)
+
+GPUSTACK_CLUSTER_STATUS = gpustack_sample(
+    "gpustack:cluster_status", state="ready", **GPUSTACK_CPU)
+GPUSTACK_WORKER_STATUS = gpustack_sample(
+    "gpustack:worker_status", state="ready", **GPUSTACK_CPU,
+    **GPUSTACK_WORKER)
+
+# Le serveur de l'issue 5902 : deux clusters, des workers, un modèle.
+GPUSTACK_SERVER_BODY = gpustack_body([
+    gpustack_sample("gpustack:cluster_info",
+                    provider="ClusterProvider.Kubernetes", **GPUSTACK_CPU),
+    gpustack_sample("gpustack:cluster_info", cluster_id="2",
+                    cluster_name="Docker", provider="ClusterProvider.Docker"),
+    GPUSTACK_CLUSTER_STATUS,
+    gpustack_sample("gpustack:cluster_status", cluster_id="2",
+                    cluster_name="Docker", state="ready"),
+    gpustack_sample("gpustack:worker_info", os="linux", arch="amd64",
+                    **GPUSTACK_CPU, **GPUSTACK_WORKER),
+    GPUSTACK_WORKER_STATUS,
+    gpustack_sample("gpustack:model_info", model_id="1",
+                    model_name="Qwen3.5-GGUF", runtime="llama.cpp",
+                    runtime_version="cpu", source="model_scope",
+                    source_key="unsloth/Qwen3.5-0.8B-GGUF", **GPUSTACK_CPU),
+    gpustack_sample("gpustack:model_instance_status", model_id="1",
+                    model_name="Qwen3.5-GGUF",
+                    model_instance_name="Qwen3.5-GGUF-eek97", state="running",
+                    **GPUSTACK_CPU, **GPUSTACK_WORKER),
+    "gpustack:pd_mode_info",
+], prelude=GPUSTACK_PYTHON_PRELUDE)
+
+# Un serveur neuf : un cluster, aucun worker. Les familles restent déclarées.
+GPUSTACK_NO_WORKER_BODY = gpustack_body([
+    gpustack_sample("gpustack:cluster_info", cluster_id="1",
+                    cluster_name="Default Cluster",
+                    provider="ClusterProvider.Docker"),
+    gpustack_sample("gpustack:cluster_status", cluster_id="1",
+                    cluster_name="Default Cluster", state="ready"),
+    "gpustack:worker_info", "gpustack:worker_status", "gpustack:model_info",
+], prelude=GPUSTACK_PYTHON_PRELUDE)
+
+# Un serveur dont le premier relevé n'est pas encore en cache : les
+# collecteurs par défaut et le bus, rien du parc.
+GPUSTACK_STARTING_BODY = gpustack_body(
+    [GPUSTACK_ISSUE_BUS + " 1.0"], prelude=GPUSTACK_PYTHON_PRELUDE)
+
+GPUSTACK_NODE_SAMPLES = [
+    gpustack_sample("gpustack:worker_node_os_info", name="Ubuntu",
+                    version="24.04.2 LTS (Noble Numbat)", **GPUSTACK_NODE),
+    gpustack_sample("gpustack:worker_node_cpu_utilization_rate", "3.5",
+                    **GPUSTACK_NODE),
+    gpustack_sample("gpustack:worker_node_memory_used_bytes",
+                    "2.01326592e+10", **GPUSTACK_NODE),
+]
+GPUSTACK_GPU_SAMPLES = [
+    gpustack_sample("gpustack:worker_node_gpu_info", **GPUSTACK_GPU),
+    gpustack_sample("gpustack:worker_node_gpu_utilization_rate", "17.0",
+                    **GPUSTACK_GPU),
+    gpustack_sample("gpustack:worker_node_gram_used_bytes", "2.0588724224e+10",
+                    **GPUSTACK_GPU),
+]
+GPUSTACK_FS_SAMPLE = gpustack_sample(
+    "gpustack:worker_node_filesystem_used_bytes", "4.12316860416e+11",
+    mountpoint="/", **GPUSTACK_NODE)
+
+# Un worker à GPU, puis un worker sans carte : mêmes familles, déclarées vides.
+GPUSTACK_WORKER_BODY = gpustack_body(
+    GPUSTACK_NODE_SAMPLES + GPUSTACK_GPU_SAMPLES + [GPUSTACK_FS_SAMPLE])
+GPUSTACK_CPU_WORKER_BODY = gpustack_body(
+    GPUSTACK_NODE_SAMPLES + ["gpustack:worker_node_gpu_info",
+                             "gpustack:worker_node_gpu_utilization_rate",
+                             GPUSTACK_FS_SAMPLE])
+
+# Les mêmes séries relayées : une fédération Prometheus ajoute instance et job
+# côté serveur ; côté worker, où instance existe déjà, elle le renomme
+# exported_instance. Un Pushgateway ne pose que job.
+GPUSTACK_FEDERATED_SERVER_BODY = gpustack_body([
+    gpustack_sample("gpustack:cluster_status", state="ready",
+                    instance="10.42.0.24:10161", job="gpustack-server",
+                    **GPUSTACK_CPU),
+    "gpustack:worker_status"])
+GPUSTACK_PUSHED_SERVER_BODY = gpustack_body([
+    gpustack_sample("gpustack:cluster_status", state="ready", job="gpu-batch",
+                    **GPUSTACK_CPU),
+    "gpustack:worker_status"])
+GPUSTACK_FEDERATED_WORKER_BODY = gpustack_body([
+    gpustack_sample("gpustack:worker_node_cpu_utilization_rate", "3.5",
+                    exported_instance="10.42.3.138",
+                    instance="10.42.3.138:10151", job="gpustack-workers",
+                    **GPUSTACK_WORKER)])
+
+# Une règle d'alerte qui cite les séries, et une page qui les montre.
+GPUSTACK_PROMQL_BODY = (
+    "groups:\n  - name: gpustack\n    rules:\n      - alert: WorkerDown\n"
+    '        expr: gpustack:worker_status{state!="ready"} == 1 and on() '
+    'gpustack:cluster_status{cluster_id="1",cluster_name="CPU"} == 1\n')
+GPUSTACK_DOC_PAGE_BODY = (
+    "<html><body><pre>\n# TYPE gpustack:worker_status gauge\n"
+    "# TYPE gpustack:worker_node_gpu_utilization_rate gauge\n"
+    "<code>%s</code>\n<code>%s</code></pre></body></html>"
+    % (GPUSTACK_CLUSTER_STATUS, GPUSTACK_GPU_SAMPLES[1]))
+
+# Verbatim, réplique : le 404 de FastAPI sur toute autre route du port.
+GPUSTACK_NOT_FOUND_BODY = '{"detail":"Not Found"}'
+
+
+def gpustack_block():
+    doc = load(GPUSTACK_TEMPLATE)
+    blocks = [b for b in (doc.get("http") or [])
+              if "{{BaseURL}}%s" % GPUSTACK_ROUTE in (b.get("path") or [])]
+    assert blocks, "le template n'interroge pas GET /metrics"
+    return blocks[0]
+
+
+def gpustack_dsl_matchers():
+    matchers = [m for m in (gpustack_block().get("matchers") or [])
+                if m.get("type") == "dsl"]
+    assert len(matchers) == 2, (
+        "le template ne porte pas un matcher par exportateur — %d"
+        % len(matchers))
+    return matchers
+
+
+def gpustack_exporter_fires(body, status=200):
+    """(exportateur du serveur, exportateur d'un worker)."""
+    server, worker = [mcpo_dsl_hits(m, [(status, body)])
+                      for m in gpustack_dsl_matchers()]
+    return server, worker
+
+
+def gpustack_fires(body=None, status=200):
+    if body is None:
+        body = GPUSTACK_SERVER_BODY
+    verdicts = gpustack_exporter_fires(body, status)
+    if gpustack_block().get("matchers-condition") == "and":
+        return all(verdicts)
+    return any(verdicts)
+
+
+def gpustack_extracted(body):
+    found = set()
+    for extractor in gpustack_block().get("extractors") or []:
+        group = extractor.get("group", 0)
+        for pattern in extractor.get("regex") or []:
+            for m in re.finditer(pattern, body):
+                found.add(m.group(group))
+    return sorted(found)
+
+
+def test_gpustack_probe_reads_only_the_metrics_route():
+    doc = load(GPUSTACK_TEMPLATE)
+    assert request_routes(doc) == {("GET", GPUSTACK_ROUTE)}, sorted(
+        request_routes(doc))
+    assert doc["info"]["severity"] == "medium"
+    assert doc["info"]["metadata"]["max-request"] == 1
+    assert doc["info"]["metadata"]["product"] == "gpustack"
+    for block in doc.get("http") or []:
+        assert not block.get("body") and not block.get("raw")
+        for path in block.get("path") or []:
+            for route in ("/metrics/", "/docs", "/openapi.json", "/v2/", "?"):
+                assert route not in path, (
+                    "le template interroge %s — la liste des workers et les "
+                    "séries brutes sont l'impact, pas la preuve" % route)
+    for matcher in gpustack_block().get("matchers") or []:
+        assert matcher.get("type") != "status", "le constat lit le statut HTTP"
+        assert not matcher.get("name"), (
+            "un matcher nommé sous « or » écrit sa propre ligne de résultat")
+
+
+def test_gpustack_fixture_builder_renders_the_lines_a_real_server_serves():
+    """
+    L'aide ne vaut que si elle rend ce que le produit rend : chaque ligne de
+    l'issue 5902 est recomposée depuis les étiquettes dans l'ordre où le code
+    les déclare, et doit ressortir identique, à la valeur près que awk a ôtée.
+    """
+    def labels_of(line):
+        return line.rsplit(" ", 1)[0]
+
+    assert labels_of(gpustack_sample(
+        "gpustack:cluster_status", cluster_id="2", cluster_name="Docker",
+        state="ready")) == GPUSTACK_ISSUE_CLUSTER_STATUS
+    assert labels_of(gpustack_sample(
+        "gpustack:worker_status", cluster_id="1", cluster_name="CPU",
+        worker_id="3", worker_name="server0001",
+        state="ready")) == GPUSTACK_ISSUE_WORKER_STATUS
+    assert labels_of(GPUSTACK_WORKER_STATUS) == GPUSTACK_ISSUE_WORKER_STATUS
+    for verbatim in (GPUSTACK_ISSUE_CLUSTER_STATUS, GPUSTACK_ISSUE_CLUSTER_INFO,
+                     GPUSTACK_ISSUE_WORKER_STATUS, GPUSTACK_ISSUE_WORKER_INFO,
+                     GPUSTACK_ISSUE_MODEL_INFO, GPUSTACK_ISSUE_INSTANCE_STATUS):
+        assert verbatim + " 1.0\n" in GPUSTACK_SERVER_BODY, (
+            "le corps du serveur ne porte pas la ligne relevée — %s" % verbatim)
+    assert GPUSTACK_SERVER_BODY.index("gpustack:cluster_info{") < \
+        GPUSTACK_SERVER_BODY.index("gpustack:cluster_status{") < \
+        GPUSTACK_SERVER_BODY.index("gpustack:worker_status{"), (
+            "le collecteur rend ses familles dans l'ordre où il les déclare")
+    assert "# TYPE gpustack:worker_status gauge\n# HELP" in \
+        GPUSTACK_NO_WORKER_BODY, "une famille vide reste déclarée"
+
+
+def test_gpustack_server_matcher_rests_on_two_joined_series():
+    for body, why in (
+        (GPUSTACK_SERVER_BODY, "le serveur de l'issue 5902"),
+        (GPUSTACK_NO_WORKER_BODY, "un serveur neuf, sans worker enrôlé"),
+        (gpustack_body([GPUSTACK_CLUSTER_STATUS, GPUSTACK_WORKER_STATUS]),
+         "les deux seules familles, sans les collecteurs Python"),
+        (gpustack_body([GPUSTACK_CLUSTER_STATUS.replace(
+            'state="ready"', 'state="provisioning"'),
+            "gpustack:worker_status"]),
+         "un cluster en cours de provisionnement"),
+        (GPUSTACK_SERVER_BODY.replace("\n", "\r\n"),
+         "un relais qui sert le corps en CRLF"),
+    ):
+        assert gpustack_exporter_fires(body) == (True, False), (
+            "le matcher du serveur perd %s, ou celui du worker y conclut" % why)
+    assert gpustack_fires(status=203), "le constat dépend du statut HTTP"
+
+    for body, why in (
+        (GPUSTACK_STARTING_BODY,
+         "un serveur qui nomme le produit sans rien publier du parc"),
+        (gpustack_body([GPUSTACK_CLUSTER_STATUS]),
+         "gpustack:cluster_status seule, sans gpustack:worker_status"),
+        (gpustack_body(["gpustack:cluster_status", GPUSTACK_WORKER_STATUS]),
+         "gpustack:worker_status seule, sans échantillon de cluster"),
+        (gpustack_body(["gpustack:cluster_status", "gpustack:worker_status"]),
+         "les deux familles déclarées, aucun cluster"),
+        (gpustack_body([GPUSTACK_CLUSTER_STATUS, GPUSTACK_WORKER_STATUS],
+                       metadata=False),
+         "les lignes sans # TYPE de famille"),
+        (gpustack_body([GPUSTACK_CLUSTER_STATUS.replace(
+            "gpustack:cluster_status", "xgpustack:cluster_status"),
+            "gpustack:worker_status"]),
+         "une série dont le nom finit seulement par celui du produit"),
+        (gpustack_body([GPUSTACK_CLUSTER_STATUS.replace(
+            "gpustack:", "gpustack_"), "gpustack_worker_status"]),
+         "un préfixe à tiret bas, qui n'est pas celui du produit"),
+        (gpustack_body([GPUSTACK_CLUSTER_STATUS,
+                        "gpustack:worker_status_total"]),
+         "une famille dont le nom commence seulement par worker_status"),
+        (GPUSTACK_FEDERATED_SERVER_BODY,
+         "une copie republiée par une fédération"),
+        (GPUSTACK_PUSHED_SERVER_BODY, "une copie poussée dans un Pushgateway"),
+        (GPUSTACK_PROMQL_BODY, "une règle d'alerte qui cite les séries"),
+        (GPUSTACK_DOC_PAGE_BODY, "une page qui montre les lignes"),
+        (dcgm_body(), "DCGM Exporter, produit distinct déjà couvert"),
+        (nge_body(), "nvidia_gpu_exporter, produit distinct déjà couvert"),
+        (AMD_DME_BODY, "AMD Device Metrics Exporter, produit distinct"),
+        (HAMI_BODY, "HAMi, produit distinct déjà couvert"),
+        (DCGM_NODE_EXPORTER_BODY, "un exportateur Prometheus quelconque"),
+        (DCGM_VLLM_BODY, "un serveur d'inférence qui publie ses compteurs"),
+        (GPUSTACK_NOT_FOUND_BODY, "le 404 de l'exportateur"),
+        ("Unauthorized\n", "le refus d'un proxy placé devant l'instance"),
+        ("", "une réponse vide"),
+    ):
+        assert not gpustack_fires(body), "le template conclut sur %s" % why
+
+
+def test_gpustack_worker_matcher_rests_on_a_node_series_joined_to_worker_name():
+    for body, why in (
+        (GPUSTACK_WORKER_BODY, "un worker à GPU"),
+        (GPUSTACK_CPU_WORKER_BODY, "un worker sans carte"),
+        (gpustack_body([GPUSTACK_GPU_SAMPLES[1]]),
+         "les seules séries de GPU, dont l'accolade s'ouvre sur gpu_chip_index"),
+        (gpustack_body([GPUSTACK_FS_SAMPLE]),
+         "une série de système de fichiers, où mountpoint s'intercale"),
+        (GPUSTACK_WORKER_BODY.replace("\n", "\r\n"), "le corps en CRLF"),
+    ):
+        assert gpustack_exporter_fires(body) == (False, True), (
+            "le matcher du worker perd %s, ou celui du serveur y conclut" % why)
+    assert 'instance="10.42.3.138"' in GPUSTACK_WORKER_BODY, (
+        "le worker pose lui-même « instance » : le garde ne doit pas la lire "
+        "comme la marque d'une copie")
+
+    node = GPUSTACK_NODE_SAMPLES[1]
+    for body, why in (
+        (gpustack_body([node.replace(',worker_name="server0001"', "")]),
+         "une série de nœud sans worker_name"),
+        (gpustack_body([node.replace('worker_name="server0001"',
+                                     'worker_name=""')]),
+         "un worker_name vide"),
+        (gpustack_body([node.replace(",worker_name=", ",xworker_name=")]),
+         "une étiquette qui finit seulement par worker_name"),
+        (gpustack_body([node.replace("gpustack:worker_node_", "node_")]),
+         "worker_name sur une série qui n'est pas du produit"),
+        (gpustack_body([GPUSTACK_WORKER_STATUS]),
+         "une série du serveur, qui porte worker_name sans être worker_node_"),
+        (gpustack_body([node], metadata=False),
+         "la ligne sans # TYPE de famille"),
+        (GPUSTACK_FEDERATED_WORKER_BODY,
+         "une copie republiée par une fédération"),
+        ("<html><pre>\n# TYPE gpustack:worker_node_cpu_utilization_rate gauge\n"
+         "<code>%s</code></pre></html>" % node,
+         "une page qui cite la ligne dans une balise"),
+    ):
+        assert not gpustack_fires(body), "le template conclut sur %s" % why
+
+
+def test_gpustack_and_the_gpu_exporters_do_not_answer_each_other():
+    for body in (GPUSTACK_SERVER_BODY, GPUSTACK_NO_WORKER_BODY,
+                 GPUSTACK_WORKER_BODY, GPUSTACK_CPU_WORKER_BODY):
+        assert not dcgm_fires(body), "le template DCGM conclut sur GPUStack"
+        assert not nge_fires(body), (
+            "le template nvidia_gpu_exporter conclut sur GPUStack")
+        assert not amd_dme_fires(body), (
+            "le template AMD Device Metrics Exporter conclut sur GPUStack")
+        assert not hami_fires(body), "le template HAMi conclut sur GPUStack"
+    for body in (DCGM_BODY, NGE_BODY, AMD_DME_BODY, HAMI_BODY,
+                 HAMI_SCHEDULER_BODY, HAMI_LEGACY_BODY):
+        assert not gpustack_fires(body)
+
+
+def test_gpustack_extraction_reports_provider_and_gpu_model_without_names():
+    extractors = gpustack_block().get("extractors") or []
+    assert len(extractors) == 1, "une ligne de résultat par instance"
+    assert gpustack_extracted(GPUSTACK_SERVER_BODY) == [
+        'provider="ClusterProvider.Docker"',
+        'provider="ClusterProvider.Kubernetes"',
+    ], gpustack_extracted(GPUSTACK_SERVER_BODY)
+    assert gpustack_extracted(GPUSTACK_WORKER_BODY) == [
+        'gpu_name="NVIDIA GeForce RTX 4090"',
+    ], gpustack_extracted(GPUSTACK_WORKER_BODY)
+    assert gpustack_extracted(GPUSTACK_CPU_WORKER_BODY) == []
+    for body in (GPUSTACK_SERVER_BODY, GPUSTACK_NO_WORKER_BODY,
+                 GPUSTACK_WORKER_BODY, GPUSTACK_CPU_WORKER_BODY):
+        extracted = gpustack_extracted(body)
+        for leaked in ("server0001", "CPU", "Default Cluster", "10.42.",
+                       "Qwen", "unsloth", "worker_", "cluster_", "Ubuntu"):
+            assert not any(leaked in value for value in extracted), (
+                "l'extracteur recopie %s dans le rapport — %s"
+                % (leaked, extracted))
+
+
+@pytest.mark.skipif(shutil.which("nuclei") is None, reason="nuclei absent")
+def test_gpustack_matcher_compiles_and_fires_against_a_live_server():
+    """
+    Le serveur de test rend ce que la réplique a rendu : le corps sur
+    /metrics, le 404 JSON de FastAPI ailleurs. Le template et le pack entier
+    ont aussi été lancés le 2026-12-09 contre les répliques elles-mêmes —
+    serveur avec et sans worker, worker avec et sans GPU : seul ce template
+    conclut, une fois.
+    """
+    def scan(body, templates=GPUSTACK_TEMPLATE):
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                seen.append(self.path)
+                if self.path == GPUSTACK_ROUTE:
+                    payload = body.encode()
+                    self.send_response(200)
+                    self.send_header("content-type",
+                                     "text/plain; version=1.0.0; charset=utf-8")
+                else:
+                    payload = GPUSTACK_NOT_FOUND_BODY.encode()
+                    self.send_response(404)
+                    self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(payload)))
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(payload)
+
+            def do_POST(self):
+                length = int(self.headers.get("content-length") or 0)
+                if length:
+                    self.rfile.read(length)
+                seen.append(self.path)
+                payload = b'{"detail":"Method Not Allowed"}'
+                self.send_response(405)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            do_HEAD = do_OPTIONS = do_GET
+            do_PUT = do_PATCH = do_DELETE = do_POST
+
+            def log_message(self, *args):
+                pass
+
+        class Server(http.server.ThreadingHTTPServer):
+            # Sous le pack entier, nuclei ouvre plus de connexions à la fois
+            # que la file d'attente par défaut (5) n'en garde.
+            request_queue_size = 128
+            daemon_threads = True
+
+        server = Server(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            r = subprocess.run(
+                ["nuclei", "-t", templates,
+                 "-u", "http://127.0.0.1:%d" % server.server_port,
+                 "-duc", "-auth=false", "-jsonl", "-silent", "-omit-raw"],
+                capture_output=True, text=True, timeout=180,
+                stdin=subprocess.DEVNULL,
+            )
+        finally:
+            server.shutdown()
+            server.server_close()
+        assert r.returncode == 0, r.stdout + r.stderr
+        results = [json.loads(line) for line in r.stdout.splitlines()
+                   if line.strip()]
+        return seen, [(item["template-id"],
+                       sorted(item.get("extracted-results") or []))
+                      for item in results]
+
+    seen, hits = scan(GPUSTACK_SERVER_BODY)
+    assert seen == [GPUSTACK_ROUTE], seen
+    assert hits == [("gpustack-metrics-exposed", [
+        'provider="ClusterProvider.Docker"',
+        'provider="ClusterProvider.Kubernetes"',
+    ])], hits
+
+    _, hits = scan(GPUSTACK_WORKER_BODY)
+    assert hits == [("gpustack-metrics-exposed",
+                     ['gpu_name="NVIDIA GeForce RTX 4090"'])], hits
+
+    _, hits = scan(GPUSTACK_NO_WORKER_BODY)
+    assert hits == [("gpustack-metrics-exposed",
+                     ['provider="ClusterProvider.Docker"'])], hits
+
+    _, hits = scan(GPUSTACK_CPU_WORKER_BODY)
+    assert hits == [("gpustack-metrics-exposed", [])], hits
+
+    for body in (GPUSTACK_STARTING_BODY, GPUSTACK_FEDERATED_SERVER_BODY,
+                 GPUSTACK_PUSHED_SERVER_BODY, GPUSTACK_FEDERATED_WORKER_BODY,
+                 gpustack_body([GPUSTACK_CLUSTER_STATUS]),
+                 GPUSTACK_PROMQL_BODY, GPUSTACK_DOC_PAGE_BODY, dcgm_body()):
+        _, hits = scan(body)
+        assert hits == [], (body, hits)
+
+    # Le pack entier contre le même serveur : seul ce template conclut.
+    for body in (GPUSTACK_SERVER_BODY, GPUSTACK_WORKER_BODY):
+        _, hits = scan(body, templates=TEMPLATES_DIR)
+        assert [template for template, _ in hits] == [
+            "gpustack-metrics-exposed"], hits
