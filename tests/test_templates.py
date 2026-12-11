@@ -65136,3 +65136,546 @@ def test_gpustack_matcher_compiles_and_fires_against_a_live_server():
         _, hits = scan(body, templates=TEMPLATES_DIR)
         assert [template for template, _ in hits] == [
             "gpustack-metrics-exposed"], hits
+
+
+# --------------------------------------------------------------------------
+# Streamlit (streamlit/streamlit) : le serveur d'application n'a pas de couche
+# d'identité — aucune de ses routes ne porte de dépendance d'authentification,
+# st.login() est appelé par le script et ne ferme rien — et il écoute sur
+# toutes les interfaces sans aucun drapeau, server.address étant livré sans
+# valeur. GET /_stcore/host-config est la route où cela se lit sans ouvrir de
+# session.
+#
+# Ce que cette section amarre, et qui ne se devine pas :
+#
+#   - les corps sont ceux de répliques lancées le 2026-12-11 depuis les
+#     paquets PyPI, « streamlit run app.py » sur la boucle locale : 1.28.0 et
+#     1.45.1 sous Tornado, 1.68.0 sous Starlette et uvicorn ;
+#   - la sérialisation change avec le serveur : json.dumps et ses séparateurs
+#     par défaut sous Tornado (602 et 682 octets), compacte sous Starlette
+#     (687 octets) ;
+#   - la route n'existe que depuis la 1.28.0, où elle n'a que trois clés ;
+#     avant elle, /_stcore/allowed-message-origins rendait allowedOrigins et
+#     useExternalAuthToken seuls — une seule clé propre au produit, que le
+#     template ne revendique pas ;
+#   - un chemin inconnu rend la coquille HTML de l'interface, en 404 sur la
+#     1.28.0 et en 200 sur la 1.45.1 et la 1.68.0 : le statut ne sépare rien ;
+#   - useExternalAuthToken est écrit en dur à False par les deux handlers :
+#     un true vient d'une plateforme qui remplace la route, et le constat ne
+#     s'y applique pas ;
+#   - client.allowedOrigins remplace la liste, crochets d'une origine IPv6
+#     compris, et la vide quand il vaut [] — relevé sur une quatrième
+#     réplique, servie sous server.baseUrlPath.
+
+STREAMLIT_TEMPLATE = os.path.join(TEMPLATES_DIR, "exposure",
+                                  "streamlit-app-exposed.yaml")
+
+STREAMLIT_ROUTE = "/_stcore/host-config"
+STREAMLIT_HEALTH_ROUTE = "/_stcore/health"
+
+# _DEFAULT_ALLOWED_MESSAGE_ORIGINS, identique sur les trois versions.
+STREAMLIT_DEFAULT_ORIGINS = (
+    "https://devel.streamlit.test", "https://*.streamlit.apptest",
+    "https://*.streamlitapp.test", "https://*.streamlitapp.com",
+    "https://share.streamlit.io", "https://share-demo.streamlit.io",
+    "https://share-head.streamlit.io", "https://share-staging.streamlit.io",
+    "https://*.demo.streamlit.run", "https://*.head.streamlit.run",
+    "https://*.staging.streamlit.run", "https://*.streamlit.run",
+    "https://*.demo.streamlit.app", "https://*.head.streamlit.app",
+    "https://*.staging.streamlit.app", "https://*.streamlit.app",
+)
+
+# Les six clés qui suivent allowedOrigins, dans l'ordre où les handlers les
+# déclarent et avec le littéral que chacun écrit.
+STREAMLIT_HOST_CONFIG_KEYS = (
+    ("useExternalAuthToken", False),
+    ("enableCustomParentMessages", False),
+    ("enforceDownloadInNewTab", False),
+    ("metricsUrl", ""),
+    ("blockErrorDialogs", False),
+    ("resourceCrossOriginMode", None),
+)
+
+
+def streamlit_host_config(keys=6, origins=STREAMLIT_DEFAULT_ORIGINS,
+                          compact=True, **overrides):
+    """
+    Le document de host-config : allowedOrigins, puis les `keys` premières
+    clés du handler. `compact` est la sérialisation de JSONResponse sous
+    Starlette ; sans lui, celle de json.dumps, par laquelle passait Tornado.
+    """
+    document = {"allowedOrigins": list(origins)}
+    for name, literal in STREAMLIT_HOST_CONFIG_KEYS[:keys]:
+        document[name] = overrides.get(name, literal)
+    if compact:
+        return json.dumps(document, separators=(",", ":"))
+    return json.dumps(document)
+
+
+# Verbatim, réplique 1.68.0 (Starlette) : GET /_stcore/host-config.
+STREAMLIT_1_68_BODY = streamlit_host_config()
+# Verbatim, réplique 1.45.1 (Tornado) : six clés, resourceCrossOriginMode
+# n'y est pas encore.
+STREAMLIT_1_45_BODY = streamlit_host_config(keys=5, compact=False)
+# Verbatim, réplique 1.28.0 (Tornado) : la première forme de la route.
+STREAMLIT_1_28_BODY = streamlit_host_config(keys=2, compact=False)
+# Verbatim, réplique 1.68.0 lancée avec client.allowedOrigins posé.
+STREAMLIT_CUSTOM_ORIGINS_BODY = streamlit_host_config(
+    origins=("https://portail.replica-r93668.test", "http://[::1]:8080"))
+# Verbatim, même réplique avec client.allowedOrigins = [].
+STREAMLIT_NO_ORIGINS_BODY = streamlit_host_config(origins=())
+
+# Verbatim, réplique 1.68.0 : GET /_stcore/health.
+STREAMLIT_HEALTH_BODY = "ok"
+# Verbatim, même instance : GET /page2/_stcore/host-config, chemin réservé.
+STREAMLIT_NOT_FOUND_BODY = "Not Found"
+# Verbatim, même instance : POST /_stcore/host-config.
+STREAMLIT_METHOD_NOT_ALLOWED_BODY = "Method Not Allowed"
+# Verbatim, réplique 1.28.0 : GET /nope/xyz — la coquille de l'interface, que
+# la 1.45.1 et la 1.68.0 rendent en 200 sur le même chemin.
+STREAMLIT_SHELL_BODY = (
+    '<!doctype html><html lang="en"><head><meta charset="UTF-8"/><meta na'
+    'me="viewport" content="width=device-width,initial-scale=1,shrink-to-'
+    'fit=no"/><link rel="shortcut icon" href="./favicon.png"/><link rel="'
+    'preload" href="./static/media/SourceSansPro-Regular.0d69e5ff5e92ac64'
+    'a0c9.woff2" as="font" type="font/woff2" crossorigin><link rel="prelo'
+    'ad" href="./static/media/SourceSerifPro-SemiBold.5c1d378dd5990ef334c'
+    'a.woff2" as="font" type="font/woff2" crossorigin><link rel="preload"'
+    ' href="./static/media/SourceSansPro-Bold.118dea98980e20a81ced.woff2"'
+    ' as="font" type="font/woff2" crossorigin><title>Streamlit</title><sc'
+    'ript>window.prerenderReady=!1</script><script defer="defer" src="./s'
+    'tatic/js/main.3afeb7b0.js"></script><link href="./static/css/main.77'
+    'd1c464.css" rel="stylesheet"></head><body><noscript>You need to enab'
+    'le JavaScript to run this app.</noscript><div id="root"></div></body'
+    '></html>')
+
+# Ce que /_stcore/allowed-message-origins rendait de la 1.18.0 à la 1.27.0,
+# lu dans le handler de ces étiquettes et non relevé sur une réplique.
+STREAMLIT_PRE_1_28_BODY = streamlit_host_config(keys=1, compact=False)
+# Une plateforme qui remplace la route pour annoncer un jeton externe.
+STREAMLIT_EXTERNAL_TOKEN_BODY = streamlit_host_config(
+    useExternalAuthToken=True, enableCustomParentMessages=True)
+# La même, sans jeton externe : rien n'y dit qu'une identité est gérée.
+STREAMLIT_PARENT_MESSAGES_BODY = streamlit_host_config(
+    enableCustomParentMessages=True)
+
+# Un intermédiaire qui réindente.
+STREAMLIT_REINDENTED_BODY = (
+    "\n" + json.dumps(json.loads(STREAMLIT_1_68_BODY), indent=2) + "\n")
+# Une supervision qui recopie la réponse sous une clé à elle.
+STREAMLIT_COMPOSITE_BODY = (
+    '{"checked_at":0,"streamlit":' + STREAMLIT_1_68_BODY + "}")
+# La charge utile entière derrière une clé qui n'est pas la sienne.
+STREAMLIT_LEADING_KEY_BODY = '{"status":"ok",' + STREAMLIT_1_68_BODY[1:]
+# Le document cité dans une valeur de chaîne, puis dans une page.
+STREAMLIT_QUOTED_IN_JSON_BODY = json.dumps(
+    {"body": STREAMLIT_1_68_BODY}, separators=(",", ":"))
+STREAMLIT_QUOTED_IN_HTML_BODY = (
+    "<html><body><pre>" + STREAMLIT_1_68_BODY + "</pre></body></html>")
+# Le couple, séparé par une autre clé puis inversé.
+STREAMLIT_SPLIT_COUPLE_BODY = (
+    '{"allowedOrigins":[],"useExternalAuthToken":false,"metricsUrl":"",'
+    '"enableCustomParentMessages":false}')
+STREAMLIT_SWAPPED_COUPLE_BODY = (
+    '{"allowedOrigins":[],"enableCustomParentMessages":false,'
+    '"useExternalAuthToken":false}')
+# Le couple présent, mais qui ne suit pas la liste.
+STREAMLIT_DETACHED_COUPLE_BODY = (
+    '{"allowedOrigins":[],"metricsUrl":"","useExternalAuthToken":false,'
+    '"enableCustomParentMessages":false}')
+# allowedOrigins qui n'est pas une liste.
+STREAMLIT_ORIGINS_AS_STRING_BODY = (
+    '{"allowedOrigins":"*","useExternalAuthToken":false,'
+    '"enableCustomParentMessages":false}')
+# La configuration CORS d'un service quelconque : allowedOrigins est son
+# vocabulaire autant que celui de Streamlit.
+OTHER_CORS_CONFIG_BODY = (
+    '{"allowedOrigins":["https://app.intranet.test"],"allowedMethods":["GET",'
+    '"POST"],"allowCredentials":true,"maxAge":3600}')
+# Le refus d'un proxy placé devant l'instance.
+STREAMLIT_PROXY_DENIED_BODY = (
+    '<html><head><title>401 Authorization Required</title></head>'
+    '<body><center><h1>401 Authorization Required</h1></center></body></html>')
+
+
+def streamlit_block():
+    doc = load(STREAMLIT_TEMPLATE)
+    blocks = [b for b in (doc.get("http") or [])
+              if "{{BaseURL}}%s" % STREAMLIT_ROUTE in (b.get("path") or [])]
+    assert blocks, "le template ne lit pas GET /_stcore/host-config"
+    return blocks[0]
+
+
+def streamlit_fires(body, status=200):
+    """
+    Sémantique nuclei d'un bloc à une seule requête : chaque matcher est évalué
+    contre la part qu'il déclare, et matchers-condition les joint.
+    """
+    block = streamlit_block()
+
+    verdicts = []
+    for matcher in block.get("matchers") or []:
+        if matcher.get("type") == "status":
+            verdicts.append(status in (matcher.get("status") or []))
+        else:
+            assert matcher.get("part") == "body", matcher
+            verdicts.append(body_matcher_hits(matcher, body))
+    assert verdicts, "bloc sans matcher"
+
+    if block.get("matchers-condition") == "or":
+        return any(verdicts)
+    return all(verdicts)
+
+
+def test_streamlit_fixtures_hold_the_bodies_read_on_the_replicas():
+    for body, size, digest, keys in (
+            (STREAMLIT_1_68_BODY, 687,
+             "916d7aea61dc72411b8c94b2df9f442caab805a1b5600bae7cad3be076a7709c",
+             7),
+            (STREAMLIT_1_45_BODY, 682,
+             "2ea6ab6cec161d479a2b241c127ea125031621624215347e4bda3f632153c9cd",
+             6),
+            (STREAMLIT_1_28_BODY, 602,
+             "edd16e00a24584ebe8be9ac27120716e6409f09e41f13f0bde5913b0c43a291d",
+             3),
+            (STREAMLIT_CUSTOM_ORIGINS_BODY, 247,
+             "6a76612601f96dc278332c5bc345ecd846e7ef7b07be5acaf38509b4844afd40",
+             7)):
+        assert len(body.encode()) == size, "la taille relevée sur la réplique"
+        assert hashlib.sha256(body.encode()).hexdigest() == digest, (
+            "le corps n'est plus, octet pour octet, celui que la réplique a "
+            "rendu")
+        assert len(json.loads(body)) == keys
+
+    assert list(json.loads(STREAMLIT_1_68_BODY)) == ["allowedOrigins"] + [
+        name for name, _ in STREAMLIT_HOST_CONFIG_KEYS], (
+        "l'ordre du dictionnaire que create_host_config_routes sérialise")
+    assert list(json.loads(STREAMLIT_1_28_BODY)) == [
+        "allowedOrigins", "useExternalAuthToken",
+        "enableCustomParentMessages"], (
+        "la première forme de la route : la liste, puis le couple, et rien "
+        "d'autre")
+    assert len(json.loads(STREAMLIT_1_68_BODY)["allowedOrigins"]) == 16
+    assert '": ' in STREAMLIT_1_45_BODY and '": ' not in STREAMLIT_1_68_BODY, (
+        "Tornado espace ses séparateurs, Starlette non")
+
+    assert len(STREAMLIT_NO_ORIGINS_BODY.encode()) == 190
+    assert json.loads(STREAMLIT_NO_ORIGINS_BODY)["allowedOrigins"] == []
+    assert len(STREAMLIT_HEALTH_BODY.encode()) == 2
+    assert len(STREAMLIT_NOT_FOUND_BODY.encode()) == 9
+    assert len(STREAMLIT_METHOD_NOT_ALLOWED_BODY.encode()) == 18
+    assert len(STREAMLIT_SHELL_BODY.encode()) == 892
+    assert hashlib.sha256(STREAMLIT_SHELL_BODY.encode()).hexdigest() == (
+        "dc70829ce433d401117c135564dd574953cc1d51e07efb11b8c515f8723a3972")
+
+    assert list(json.loads(STREAMLIT_PRE_1_28_BODY)) == [
+        "allowedOrigins", "useExternalAuthToken"]
+    assert json.loads(STREAMLIT_EXTERNAL_TOKEN_BODY)[
+        "useExternalAuthToken"] is True
+    assert json.loads(STREAMLIT_REINDENTED_BODY) == json.loads(
+        STREAMLIT_1_68_BODY)
+    assert STREAMLIT_REINDENTED_BODY != STREAMLIT_1_68_BODY
+    for body in (STREAMLIT_COMPOSITE_BODY, STREAMLIT_LEADING_KEY_BODY,
+                 STREAMLIT_QUOTED_IN_JSON_BODY, STREAMLIT_SPLIT_COUPLE_BODY,
+                 STREAMLIT_SWAPPED_COUPLE_BODY, STREAMLIT_DETACHED_COUPLE_BODY,
+                 STREAMLIT_ORIGINS_AS_STRING_BODY, OTHER_CORS_CONFIG_BODY):
+        assert json.loads(body) != json.loads(STREAMLIT_1_68_BODY)
+
+
+def test_streamlit_probe_reads_host_config_and_never_opens_a_session():
+    doc = load(STREAMLIT_TEMPLATE)
+    assert request_routes(doc) == {("GET", STREAMLIT_ROUTE)}, (
+        "le template ne lit que GET /_stcore/host-config : /_stcore/stream "
+        "ouvrirait une session et ferait exécuter le script de l'exploitant, "
+        "PUT /_stcore/upload_file écrirait dans la mémoire de l'instance, "
+        "/_stcore/health rend « ok » comme n'importe quel service, et la "
+        "racine rend la même coquille HTML que tout chemin inconnu")
+    assert len(doc["http"]) == 1
+    block = streamlit_block()
+    assert str(block.get("method", "GET")).upper() == "GET"
+    assert block.get("path") == ["{{BaseURL}}%s" % STREAMLIT_ROUTE], (
+        "sous {{BaseURL}} et pas {{RootURL}} : server.baseUrlPath préfixe la "
+        "route, et c'est le chemin donné au scan qui le porte")
+    assert not block.get("body") and not block.get("raw")
+    assert not block.get("headers"), (
+        "aucun en-tête : c'est l'accès anonyme direct qui est constaté")
+
+    info = doc["info"]
+    meta = info.get("metadata") or {}
+    assert meta.get("max-request") == 1
+    assert meta.get("vendor") == "streamlit"
+    assert meta.get("product") == "streamlit"
+    assert info["severity"] == "medium"
+    description = re.sub(r"\s+", " ", info["description"])
+    for marker in ("create_streamlit_routes", "runtime.connect_session()",
+                   'DEFAULT_SERVER_ADDRESS = "0.0.0.0"', "8501",
+                   "GET /_stcore/host-config", "1.28.0", "st.login()"):
+        assert marker in description, f"la description perd {marker}"
+    impact = re.sub(r"\s+", " ", info["impact"])
+    for marker in ("/_stcore/stream",
+                   "PUT /_stcore/upload_file/{session_id}/{file_id}",
+                   "_streamlit_xsrf"):
+        assert marker in impact, f"l'impact perd {marker}"
+    remediation = re.sub(r"\s+", " ", info["remediation"])
+    for marker in ('server.address = "127.0.0.1"', "127.0.0.1:8501:8501",
+                   "st.login()"):
+        assert marker in remediation, f"la remédiation perd {marker}"
+
+
+def test_streamlit_matcher_reads_the_head_of_the_document_not_the_status():
+    block = streamlit_block()
+    assert block.get("matchers-condition") == "and"
+    matchers = block.get("matchers") or []
+    assert [m.get("type") for m in matchers] == ["regex"], (
+        "un seul matcher, sur le corps : les deux handlers n'ont pas de "
+        "branche d'échec, donc le statut n'écarte rien que le corps n'écarte "
+        "déjà, et la coquille HTML d'un chemin inconnu arrive elle aussi en "
+        "200")
+    assert matchers[0].get("condition") == "and", (
+        "l'ancrage et le couple doivent tenir ensemble : allowedOrigins seul "
+        "est le vocabulaire de n'importe quelle configuration CORS")
+    expressions = matchers[0].get("regex") or []
+    assert len(expressions) == 2
+    assert all("useExternalAuthToken" in e and "enableCustomParentMessages"
+               in e for e in expressions[1:]), (
+        "la signature tient aux deux clés propres au produit, exigées dans "
+        "la même expression — donc adjacentes")
+    assert expressions[0].startswith("^"), (
+        "l'ancrage sur l'ouverture du corps est ce qui dit que l'instance a "
+        "répondu d'elle-même")
+
+    for body, why in (
+            (STREAMLIT_1_68_BODY, "la 1.68.0, compacte sous Starlette"),
+            (STREAMLIT_1_45_BODY, "la 1.45.1, espacée sous Tornado"),
+            (STREAMLIT_1_28_BODY,
+             "la 1.28.0, dont le document se ferme juste après le couple"),
+            (STREAMLIT_CUSTOM_ORIGINS_BODY,
+             "une liste posée par l'exploitant, origine IPv6 comprise"),
+            (STREAMLIT_NO_ORIGINS_BODY, "une liste d'origines vide"),
+            (STREAMLIT_PARENT_MESSAGES_BODY,
+             "enableCustomParentMessages à true, qui ne dit rien de "
+             "l'identité"),
+            (STREAMLIT_REINDENTED_BODY, "le document réindenté"),
+            (STREAMLIT_1_68_BODY + "\n", "le corps suivi d'un saut de ligne")):
+        assert streamlit_fires(body), f"le template ne reconnaît pas {why}"
+
+    for status in (203, 404, 503):
+        assert streamlit_fires(STREAMLIT_1_68_BODY, status=status), (
+            "le template dépend du statut alors qu'aucun matcher n'est censé "
+            f"le lire — {status}")
+
+    for body, why in (
+            (STREAMLIT_HEALTH_BODY, "« ok » seul"),
+            ("", "un corps vide"),
+            ("{}", "un objet vide"),
+            (STREAMLIT_SHELL_BODY,
+             "la coquille de l'interface, rendue sur tout chemin inconnu"),
+            (STREAMLIT_NOT_FOUND_BODY, "le 404 d'un chemin réservé"),
+            (STREAMLIT_METHOD_NOT_ALLOWED_BODY, "le 405 de la route"),
+            (STREAMLIT_PROXY_DENIED_BODY, "le refus d'un proxy"),
+            (STREAMLIT_COMPOSITE_BODY, "une supervision qui le recopie"),
+            (STREAMLIT_LEADING_KEY_BODY, "une clé ajoutée devant"),
+            (STREAMLIT_QUOTED_IN_JSON_BODY, "le document cité en chaîne"),
+            (STREAMLIT_QUOTED_IN_HTML_BODY, "une page HTML qui le cite"),
+            (STREAMLIT_SPLIT_COUPLE_BODY, "le couple séparé par une clé"),
+            (STREAMLIT_SWAPPED_COUPLE_BODY, "le couple inversé"),
+            (STREAMLIT_DETACHED_COUPLE_BODY,
+             "le couple qui ne suit pas la liste"),
+            (STREAMLIT_ORIGINS_AS_STRING_BODY,
+             "un allowedOrigins qui n'est pas une liste"),
+            (OTHER_CORS_CONFIG_BODY, "une configuration CORS quelconque")):
+        assert not streamlit_fires(body), f"le template conclut sur {why}"
+
+    # Collisions : les autres interfaces du pack qui servent une configuration
+    # à l'anonyme, dans les deux sens.
+    for other_body, other_name in (
+            (GRADIO_CONFIG_BODY, "gradio"),
+            (GRADIO_OLD_CONFIG_BODY, "gradio, dans sa forme ancienne"),
+            (CHAINLIT_SETTINGS_BODY, "chainlit"),
+            (OPENWEBUI_CONFIG_SIGNUP_OPEN_BODY, "open-webui"),
+            (LIBRECHAT_CONFIG_REGISTRATION_OPEN_BODY, "librechat"),
+            (DIFY_SETUP_NOT_STARTED_BODY, "dify")):
+        assert not streamlit_fires(other_body), (
+            f"le template conclut sur {other_name}")
+    gradio_body_matchers = [m for m in gradio_config_block().get("matchers")
+                            or [] if m.get("part") == "body"]
+    assert gradio_body_matchers, "le voisin n'a plus de matcher sur le corps"
+    for body in (STREAMLIT_1_68_BODY, STREAMLIT_1_45_BODY,
+                 STREAMLIT_1_28_BODY):
+        assert not all(body_matcher_hits(m, body)
+                       for m in gradio_body_matchers), (
+            "le template Gradio conclut sur une instance Streamlit")
+        assert not chainlit_fires(body=body), (
+            "le template Chainlit conclut sur une instance Streamlit")
+
+
+def test_streamlit_does_not_claim_what_the_document_cannot_establish():
+    """
+    Les deux limites assumées, et ce test est là pour que le jour où l'une
+    bouge, elle bouge sciemment.
+
+    Avant la 1.28.0 le serveur ne sert pas cette route, et le document de
+    /_stcore/allowed-message-origins n'a qu'une clé propre au produit : le
+    template se tait plutôt que de conclure sur useExternalAuthToken seul.
+
+    Et un useExternalAuthToken à true ne vient jamais du serveur open source,
+    qui l'écrit en dur à False : c'est une plateforme qui remplace la route
+    pour dire au front d'attendre un jeton de la page hôte. Une identité y est
+    gérée en amont, et « sans authentification » n'y est pas établi.
+    """
+    assert not streamlit_fires(STREAMLIT_PRE_1_28_BODY), (
+        "le template reconnaît le document à deux clés d'avant la 1.28.0 : il "
+        "ne lui reste alors que useExternalAuthToken, et une clé seule ne "
+        "désigne pas un produit")
+    assert not streamlit_fires(STREAMLIT_EXTERNAL_TOKEN_BODY), (
+        "le template conclut sur une plateforme qui annonce un jeton "
+        "externe : le serveur open source n'écrit jamais ce true")
+    assert not streamlit_fires(
+            streamlit_host_config(useExternalAuthToken=True)), (
+        "le template conclut dès que le jeton externe est annoncé sans les "
+        "messages personnalisés")
+
+
+def test_streamlit_carries_no_extractor_because_the_body_is_made_of_literals():
+    assert not streamlit_block().get("extractors"), (
+        "le document est fait de littéraux du dépôt, déjà fixés par le "
+        "matcher, et la liste allowedOrigins par défaut est celle de "
+        "Streamlit Community Cloud — seize lignes identiques sur toute "
+        "instance, qui ne disent rien de celle-ci")
+
+
+@pytest.mark.skipif(shutil.which("nuclei") is None, reason="nuclei absent")
+def test_streamlit_matcher_compiles_and_fires_against_a_live_server():
+    """
+    `streamlit_fires` rejoue le matcher en Python : seul un scan contre un vrai
+    serveur dit que le moteur de nuclei lit les deux expressions pareil, qu'il
+    n'émet qu'un GET sur la route — jamais le WebSocket ni un téléversement —,
+    et qu'aucun autre template du pack ne conclut sur un serveur qui rend,
+    comme le produit, la coquille de son interface sur tout chemin inconnu.
+
+    Le serveur de test rend ce que les répliques ont rendu. Le template et le
+    pack entier ont aussi été lancés le 2026-12-11 contre les répliques
+    elles-mêmes — 1.28.0, 1.45.1 et 1.68.0, puis la 1.68.0 sous
+    server.baseUrlPath : seul ce template conclut, une fois.
+    """
+    def scan(payload, status=200, content_type="application/json",
+             shell_status=200, templates=STREAMLIT_TEMPLATE):
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                length = int(self.headers.get("content-length") or 0)
+                if length:
+                    self.rfile.read(length)
+                seen.append((self.command, self.path,
+                             self.headers.get("Cookie"),
+                             self.headers.get("Authorization")))
+                if self.command not in ("GET", "HEAD"):
+                    self.reply(405, STREAMLIT_METHOD_NOT_ALLOWED_BODY,
+                               "text/plain; charset=utf-8")
+                elif self.path == STREAMLIT_ROUTE:
+                    self.reply(status, payload, content_type)
+                elif self.path == STREAMLIT_HEALTH_ROUTE:
+                    self.reply(200, STREAMLIT_HEALTH_BODY,
+                               "text/plain; charset=utf-8")
+                else:
+                    self.reply(shell_status, STREAMLIT_SHELL_BODY,
+                               "text/html; charset=utf-8")
+
+            do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = do_GET
+            do_OPTIONS = do_GET
+
+            def reply(self, code, body, ctype):
+                data = body.encode()
+                self.send_response_only(code)
+                self.send_header("server", "uvicorn")
+                self.send_header("content-type", ctype)
+                self.send_header("content-length", str(len(data)))
+                self.send_header("cache-control", "no-cache")
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+
+        class Server(http.server.ThreadingHTTPServer):
+            # Sous le pack entier, nuclei ouvre plus de connexions à la fois
+            # que la file d'attente par défaut (5) n'en garde.
+            request_queue_size = 128
+            daemon_threads = True
+
+        server = Server(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            r = subprocess.run(
+                ["nuclei", "-t", templates,
+                 "-u", "http://127.0.0.1:%d" % server.server_port,
+                 "-duc", "-auth=false", "-jsonl", "-silent", "-omit-raw"],
+                capture_output=True, text=True, timeout=180,
+                stdin=subprocess.DEVNULL,
+            )
+        finally:
+            server.shutdown()
+            server.server_close()
+        assert r.returncode == 0, r.stdout + r.stderr
+        lines = [json.loads(line) for line in r.stdout.splitlines()
+                 if line.strip()]
+        return seen, [(item.get("template-id"),
+                       sorted(item.get("extracted-results") or []))
+                      for item in lines]
+
+    tornado = "application/json; charset=UTF-8"
+
+    seen, hits = scan(STREAMLIT_1_68_BODY)
+    assert seen == [("GET", STREAMLIT_ROUTE, None, None)], (
+        f"un GET sur la route, sans cookie ni autorisation — {seen}")
+    assert hits == [("streamlit-app-exposed", [])], hits
+
+    for payload, kwargs in (
+            (STREAMLIT_1_45_BODY, dict(content_type=tornado)),
+            (STREAMLIT_1_28_BODY, dict(content_type=tornado,
+                                       shell_status=404)),
+            (STREAMLIT_CUSTOM_ORIGINS_BODY, {}),
+            (STREAMLIT_NO_ORIGINS_BODY, {}),
+            (STREAMLIT_PARENT_MESSAGES_BODY, {}),
+            (STREAMLIT_REINDENTED_BODY, {}),
+            (STREAMLIT_1_68_BODY, dict(status=503))):
+        seen, hits = scan(payload, **kwargs)
+        assert hits == [("streamlit-app-exposed", [])], (payload[:80], hits)
+        assert not any(command != "GET" or path != STREAMLIT_ROUTE
+                       for command, path, _, _ in seen), seen
+
+    for payload, kwargs in (
+            (STREAMLIT_SHELL_BODY, dict(content_type="text/html; "
+                                                     "charset=utf-8")),
+            (STREAMLIT_SHELL_BODY, dict(status=404, content_type="text/html; "
+                                                                 "charset=UTF-8")),
+            (STREAMLIT_HEALTH_BODY, dict(content_type="text/plain; "
+                                                      "charset=utf-8")),
+            (STREAMLIT_PROXY_DENIED_BODY, dict(status=401,
+                                               content_type="text/html")),
+            (STREAMLIT_PRE_1_28_BODY, dict(content_type=tornado)),
+            (STREAMLIT_EXTERNAL_TOKEN_BODY, {}),
+            (STREAMLIT_COMPOSITE_BODY, {}),
+            (STREAMLIT_LEADING_KEY_BODY, {}),
+            (STREAMLIT_SPLIT_COUPLE_BODY, {}),
+            (STREAMLIT_DETACHED_COUPLE_BODY, {}),
+            (STREAMLIT_QUOTED_IN_HTML_BODY, dict(content_type="text/html")),
+            (OTHER_CORS_CONFIG_BODY, {})):
+        _, hits = scan(payload, **kwargs)
+        assert hits == [], (payload[:80], hits)
+
+    # Le pack entier contre le même serveur, sous ses deux formes — Starlette
+    # et sa coquille en 200, Tornado 1.28.0 et sa coquille en 404 : seul ce
+    # template conclut.
+    for payload, kwargs in (
+            (STREAMLIT_1_68_BODY, {}),
+            (STREAMLIT_1_28_BODY, dict(content_type=tornado,
+                                       shell_status=404))):
+        _, hits = scan(payload, templates=TEMPLATES_DIR, **kwargs)
+        assert [template for template, _ in hits] == [
+            "streamlit-app-exposed"], hits

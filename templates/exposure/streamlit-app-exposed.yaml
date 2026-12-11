@@ -1,0 +1,201 @@
+id: streamlit-app-exposed
+
+info:
+  name: Streamlit - Unauthenticated Application Server Exposed
+  author: popy21
+  severity: medium
+  description: |
+    Streamlit transforme un script Python en application web — « streamlit run
+    app.py » — et c'est l'habillage le plus répandu d'un modèle qu'on veut
+    montrer : démonstration, tableau de bord, outil interne branché sur un
+    fournisseur de LLM. Son serveur n'a pas de couche d'identité.
+    create_streamlit_routes (lib/streamlit/web/server/starlette/starlette_app.py)
+    enchaîne la santé, les métriques, host-config, les médias, le
+    téléversement, les composants et le WebSocket sans qu'aucune de ces routes
+    ne porte de dépendance d'authentification, et create_streamlit_middleware
+    n'empile que PathSecurityMiddleware, SessionMiddleware et
+    SelectiveGZipMiddleware. Le handler du WebSocket (starlette_websocket.py)
+    ne contrôle que deux en-têtes : Host, et seulement si server.allowedHosts
+    est posé — il est vide par défaut —, puis Origin, qu'il admet absent, ce
+    qui est le cas de tout client qui n'est pas un navigateur. Il appelle
+    ensuite runtime.connect_session() : la session s'ouvre et le script
+    s'exécute, qu'un cookie d'identité accompagne la connexion ou non.
+    L'écoute n'arrange rien, parce qu'elle n'est pas prudente. server.address
+    est livré sans valeur (« Default: (unset) » dans config.py), auquel cas
+    _get_server_address() retombe sur DEFAULT_SERVER_ADDRESS = "0.0.0.0" et
+    _get_bind_address() lui préfère le joker dual-stack "::" quand l'hôte a
+    l'IPv6 ; server.port vaut 8501. Un « streamlit run » sans aucun drapeau
+    écoute donc sur toutes les interfaces, là où Gradio et Chainlit retombent
+    sur 127.0.0.1 : ici l'exposition n'attend aucun geste de l'exploitant.
+    GET /_stcore/host-config est la route où cela se constate sans rien
+    déclencher. C'est la configuration que le serveur remet au front pour
+    régler son comportement dans la page qui l'héberge, et
+    create_host_config_routes y rend un JSONResponse de sept clés écrites en
+    dur — allowedOrigins, useExternalAuthToken, enableCustomParentMessages,
+    enforceDownloadInNewTab, metricsUrl, blockErrorDialogs,
+    resourceCrossOriginMode — sans jeton ni session. La route existe depuis la
+    1.28.0 : servie par Tornado d'abord (HostConfigHandler,
+    lib/streamlit/web/server/routes.py, présent jusqu'à la 1.56.0), puis par
+    Starlette et uvicorn (apparu en 1.53.0, seul depuis la 1.57.0). Elle
+    n'avait à l'origine que les trois premières clés ; les quatre autres l'ont
+    rejointe entre la 1.34.0 et la 1.48.0 sans jamais déplacer celles-là.
+    Ce que le constat ne dit pas : que le script ne demande rien. st.login()
+    — un flux OIDC déclaré dans la section [auth] de secrets.toml — est appelé
+    par le script, pas par le serveur. Il ne ferme aucune route : une
+    application qui s'en sert rend le même document, ouvre la même session et
+    s'exécute jusqu'à la ligne où elle interroge st.user. Le template établit
+    qu'aucun contrôle d'accès ne précède l'application, pas que l'application
+    n'en fait aucun.
+  impact: |
+    Le document lui-même n'apprend presque rien — ce sont des littéraux, et la
+    liste allowedOrigins par défaut est celle de Streamlit Community Cloud. Ce
+    qui coûte, c'est ce que sa lecture anonyme énonce : aucune des routes du
+    même serveur n'est mieux gardée que lui.
+    /_stcore/stream est le WebSocket de session. Qui s'y connecte reçoit
+    l'application entière : le script s'exécute pour lui à chaque interaction,
+    sur le matériel de l'exploitant ou sur son quota chez le fournisseur de
+    modèle, sans limite de débit ni notion d'appelant. Tout ce que le script
+    lit pour s'afficher sort avec lui — les données d'un tableau de bord, les
+    réponses d'un modèle interne, ce que les secrets de l'exploitant lui
+    permettent d'interroger.
+    PUT /_stcore/upload_file/{session_id}/{file_id} écrit dans la mémoire du
+    serveur (MemoryUploadedFileManager). La route exige un identifiant de
+    session vivant et, quand server.enableXsrfProtection vaut true — le
+    défaut —, le jeton XSRF en double soumission ; or le serveur remet les
+    deux à qui les demande : l'identifiant dans le message d'ouverture de
+    session, le cookie _streamlit_xsrf sur GET /_stcore/health.
+    server.maxUploadSize borne chaque fichier à 200 Mo par défaut.
+    GET /_stcore/metrics rend en clair les statistiques du runtime — les
+    compteurs de sessions en 1.68.0 —, et server.enableAgentApi, expérimental
+    et éteint par défaut, ajoute quand il est posé /_stcore/agent/interact et
+    /_stcore/agent/mcp, qui pilotent l'application sans navigateur.
+    La sévérité reste medium parce que le constat n'est pas à lui seul une
+    faute : une application Streamlit publique est un déploiement légitime et
+    courant, là où une API Ollama ou vLLM ouverte ne l'est jamais. Ce que le
+    template établit, c'est que l'application et son back-end de session
+    répondent sans identifiant — à l'exploitant de dire s'il l'a voulu.
+  remediation: |
+    Ne pas laisser l'écoute au défaut : poser server.address = "127.0.0.1"
+    dans .streamlit/config.toml, ou --server.address 127.0.0.1 sur la ligne de
+    commande, dès que l'application n'a pas à être jointe d'une autre machine.
+    Dans un conteneur, où l'écoute sur toutes les interfaces est la condition
+    pour que le port soit servi, lier la publication à la boucle locale
+    — « -p 127.0.0.1:8501:8501 » — et placer devant un proxy qui authentifie.
+    Ce proxy doit couvrir le WebSocket /_stcore/stream et les routes
+    /_stcore/upload_file et /media autant que la page : c'est par le WebSocket
+    que le script s'exécute, et fermer la racine seule ne fermerait que
+    l'affichage.
+    Quand l'application est servie comme application ASGI, st.App accepte un
+    paramètre middleware dont la pile s'exécute avant celle de Streamlit : un
+    middleware d'authentification posé là précède toutes les routes, pourvu
+    qu'il traite aussi la portée websocket.
+    st.login() répond à une autre question — qui est l'utilisateur, une fois
+    la session ouverte. Il est à sa place pour conditionner ce que le script
+    affiche, à condition que le script s'arrête réellement (st.stop()) tant
+    que st.user.is_logged_in est faux ; il ne remplace pas un contrôle placé
+    devant le serveur.
+    Ne pas compter sur server.enableCORS ni server.enableXsrfProtection, tous
+    deux à true par défaut : ils contraignent le navigateur d'un tiers, pas un
+    client qui se connecte directement, sans en-tête Origin.
+    Après une exposition, tenir pour vu ce que l'application affiche et pour
+    exécuté ce qu'elle déclenche ; relever la consommation chez le fournisseur
+    de modèle sur la période, c'est le seul endroit où l'abus laisse une trace
+    chiffrée.
+  reference:
+    - https://github.com/streamlit/streamlit/blob/develop/lib/streamlit/web/server/starlette/starlette_routes.py
+    - https://github.com/streamlit/streamlit/blob/develop/lib/streamlit/web/server/starlette/starlette_app.py
+    - https://github.com/streamlit/streamlit/blob/develop/lib/streamlit/web/server/starlette/starlette_websocket.py
+    - https://github.com/streamlit/streamlit/blob/develop/lib/streamlit/web/server/starlette/starlette_server.py
+    - https://github.com/streamlit/streamlit/blob/develop/lib/streamlit/web/server/starlette/starlette_server_config.py
+    - https://github.com/streamlit/streamlit/blob/develop/lib/streamlit/config.py
+    - https://github.com/streamlit/streamlit/blob/1.56.0/lib/streamlit/web/server/routes.py
+    - https://github.com/streamlit/streamlit/blob/develop/frontend/lib/src/hostComm/types.ts
+    - https://docs.streamlit.io/develop/api-reference/configuration/config.toml
+    - https://docs.streamlit.io/develop/concepts/connections/authentication
+  metadata:
+    max-request: 1
+    vendor: streamlit
+    product: streamlit
+  tags: ai,ml,llm,streamlit,exposure,unauth,misconfig
+
+http:
+  # Une seule lecture, et c'est la route du serveur qui ne lui fait rien
+  # faire : le handler lit une option de configuration et rend des littéraux,
+  # sans ouvrir de session ni exécuter le script. Elle se lit sous
+  # {{BaseURL}} : _with_base() préfixe la route de server.baseUrlPath quand
+  # l'exploitant en pose un, et le chemin donné au scan le porte alors.
+  #
+  # Rien d'autre n'est demandé, et le même serveur explique pourquoi.
+  #
+  # - /_stcore/stream ouvrirait une session : le script de l'exploitant
+  #   s'exécuterait pour le scanner. C'est l'abus que le constat signale, pas
+  #   ce qui l'établit.
+  # - PUT /_stcore/upload_file/{session_id}/{file_id} écrirait dans la mémoire
+  #   de l'instance auditée.
+  # - GET /_stcore/health rend « ok » en texte : c'est la sonde de n'importe
+  #   quel service, elle ne nomme rien.
+  # - La racine rend la coquille HTML de l'interface, et le serveur la rend
+  #   aussi, en 200, sur tout chemin qu'il ne connaît pas (404 avec la même
+  #   page sur les versions anciennes) : s'y accrocher ne dirait que « un
+  #   Streamlit vit ici », ce que le streamlit-detect de l'amont dit déjà.
+  - method: GET
+    path:
+      - "{{BaseURL}}/_stcore/host-config"
+
+    matchers-condition: and
+    matchers:
+      # Deux expressions, et le corps doit porter les deux. Des expressions
+      # plutôt que des mots parce que la sérialisation a changé avec le
+      # serveur : Starlette écrit compact — {"allowedOrigins":[…],"use… —
+      # quand Tornado passait par json.dumps et ses séparateurs par défaut
+      # — {"allowedOrigins": […], "use… —, et un intermédiaire qui réindente
+      # ce qu'il relaie en ferait une troisième forme. Les \s* les lisent
+      # toutes.
+      - type: regex
+        part: body
+        regex:
+          # L'ancrage, et il tient à un fait des deux handlers : le
+          # dictionnaire qu'ils sérialisent déclare allowedOrigins en premier,
+          # et sa valeur est une liste. Le document s'ouvre donc
+          # nécessairement ainsi. Cet ancrage dit que l'instance a répondu
+          # d'elle-même : il écarte la coquille HTML rendue sur un chemin
+          # inconnu, la page de connexion d'un proxy, et la supervision qui
+          # recopierait la charge utile sous une clé à elle. Le contenu de la
+          # liste est laissé libre — client.allowedOrigins la remplace, et
+          # une liste vide n'expose pas moins.
+          - '^\s*\{\s*"allowedOrigins"\s*:\s*\['
+
+          # Le couple qui nomme le produit, exigé adjacent et à la suite
+          # immédiate de la liste. allowedOrigins seul est le vocabulaire de
+          # n'importe quelle configuration CORS ; useExternalAuthToken et
+          # enableCustomParentMessages sont celui du protocole entre le front
+          # de Streamlit et la page qui l'héberge. Les deux clés se suivent
+          # dans cet ordre depuis la 1.28.0, première version à servir la
+          # route, et aucune des quatre clés ajoutées depuis ne s'est glissée
+          # entre elles : la 1.28.0 ferme l'objet juste après, les suivantes
+          # enchaînent sur une virgule — d'où le [,}] final.
+          #
+          # useExternalAuthToken doit valoir false, et ce n'est pas une
+          # précaution de forme. Les deux handlers l'écrivent en dur à False.
+          # Un true ne vient donc jamais du serveur open source : il vient
+          # d'une plateforme qui remplace la route — ce que config.py
+          # recommande aux hébergeurs — pour dire au front d'attendre un
+          # jeton de la page hôte avant d'ouvrir le WebSocket. Une identité
+          # y est gérée en amont, et le constat ne s'y applique pas.
+          # enableCustomParentMessages, lui, ne dit rien de l'identité : ses
+          # deux valeurs sont admises.
+          - '\]\s*,\s*"useExternalAuthToken"\s*:\s*false\s*,\s*"enableCustomParentMessages"\s*:\s*(true|false)\s*[,}]'
+        condition: and
+
+      # Pas de matcher de statut, et c'est délibéré. Les deux handlers n'ont
+      # pas de branche d'échec : ils rendent ce document sous un 200 ou ne
+      # rendent rien. Le statut ne sépare donc rien que le corps ne sépare
+      # déjà — la coquille HTML d'un chemin inconnu arrive elle aussi en 200
+      # — et l'exiger ferait manquer l'instance dont un intermédiaire le
+      # réécrit.
+
+    # Pas d'extracteur non plus : le document est fait de littéraux du dépôt,
+    # déjà fixés par le matcher. Il ne porte ni version, ni titre
+    # d'application, ni nom de modèle — et la liste allowedOrigins par défaut
+    # est celle de Streamlit Community Cloud, seize lignes identiques sur
+    # toute instance, qui noieraient le rapport sans rien dire de celle-ci.

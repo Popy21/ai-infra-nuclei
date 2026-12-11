@@ -29,7 +29,7 @@ est ouvert.
 amont.
 
 <!-- couverture -->
-179 templates, 176 produits.
+180 templates, 177 produits.
 
 | Produit | Template | Sévérité |
 | --- | --- | --- |
@@ -185,6 +185,7 @@ amont.
 | speaches | [`speaches-server-exposed`](templates/exposure/speaches-server-exposed.yaml) | medium |
 | stable-diffusion.cpp | [`stable-diffusion-cpp-server-exposed`](templates/exposure/stable-diffusion-cpp-server-exposed.yaml) | high |
 | steel-browser | [`steel-browser-sessions-exposed`](templates/exposure/steel-browser-sessions-exposed.yaml) | high |
+| streamlit | [`streamlit-app-exposed`](templates/exposure/streamlit-app-exposed.yaml) | medium |
 | swarmui | [`swarmui-new-session-exposed`](templates/exposure/swarmui-new-session-exposed.yaml) | high |
 | tabby | [`tabby-health-exposed`](templates/exposure/tabby-health-exposed.yaml) | medium |
 | ten-framework | [`ten-agent-server-graphs-exposed`](templates/exposure/ten-agent-server-graphs-exposed.yaml) | high |
