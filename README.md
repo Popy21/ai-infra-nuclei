@@ -29,7 +29,7 @@ est ouvert.
 amont.
 
 <!-- couverture -->
-180 templates, 177 produits.
+181 templates, 178 produits.
 
 | Produit | Template | Sévérité |
 | --- | --- | --- |
@@ -53,6 +53,7 @@ amont.
 | chroma | [`chromadb-open-instance`](templates/exposure/chromadb-open-instance.yaml) | high |
 | clearml-server | [`clearml-server-exposed`](templates/exposure/clearml-server-exposed.yaml) | high |
 | cog | [`cog-http-server-exposed`](templates/exposure/cog-http-server-exposed.yaml) | high |
+| cognee | [`cognee-health-exposed`](templates/exposure/cognee-health-exposed.yaml) | medium |
 | comfyui | [`comfyui-unauthenticated`](templates/exposure/comfyui-unauthenticated.yaml) | high |
 | dagster-webserver | [`dagster-webserver-exposed`](templates/exposure/dagster-webserver-exposed.yaml) | high |
 | db-gpt | [`db-gpt-webserver-exposed`](templates/exposure/db-gpt-webserver-exposed.yaml) | high |

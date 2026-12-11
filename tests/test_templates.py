@@ -65679,3 +65679,623 @@ def test_streamlit_matcher_compiles_and_fires_against_a_live_server():
         _, hits = scan(payload, templates=TEMPLATES_DIR, **kwargs)
         assert [template for template, _ in hits] == [
             "streamlit-app-exposed"], hits
+
+
+# --------------------------------------------------------------------------
+# Cognee (topoteretes/cognee) : l'API porte une authentification, active par
+# défaut — ses routes /api/v1/ rendent un 401 à l'anonyme —, mais la route de
+# santé est montée hors de cette dépendance. GET /health rend la version de
+# l'instance et la liste de ses capacités, dont les deux premiers littéraux
+# sont écrits en dur dans le handler : ce sont eux qui nomment le produit.
+#
+# Ce que cette section amarre, et qui ne se devine pas :
+#
+#   - les corps sont ceux d'une instance réelle lancée le 2026-12-11 : cognee
+#     1.6.12 installé depuis PyPI, « uvicorn cognee.api.client:app » sur la
+#     boucle locale, aucune variable d'authentification posée ;
+#   - la liste a trois éléments par défaut, et non deux : le handler y ajoute
+#     capture_idempotency_v1 quand le cache de session est sur un backend SQL,
+#     ce qui est le réglage livré ; CACHING=false la ramène à deux ;
+#   - l'instance en panne rend le même document en 503, « not ready » et
+#     « unhealthy », avec sa version et ses capacités — relevé en rendant le
+#     répertoire de données non inscriptible ;
+#   - la version prend le suffixe « -local » dès qu'un pyproject.toml voisine
+#     le paquet — relevé en en posant un à côté du paquet installé ;
+#   - la clé capabilities n'est livrée qu'à partir de l'étiquette v1.6.11 :
+#     avant elle le document n'a que trois clés, communes à toute sonde de
+#     santé, et le template ne le revendique pas ;
+#   - GET /health/detailed répond aussi à l'anonyme, mais fait appeler le LLM
+#     et le modèle de plongement de l'exploitant — relevé sur l'instance, au
+#     fournisseur injoignable, l'appel a tenu quarante secondes : le template
+#     ne l'interroge pas.
+
+COGNEE_TEMPLATE = os.path.join(TEMPLATES_DIR, "exposure",
+                               "cognee-health-exposed.yaml")
+
+COGNEE_ROUTE = "/health"
+COGNEE_DETAILED_ROUTE = "/health/detailed"
+
+# Les deux littéraux que le handler écrit en dur, dans son ordre, puis celui
+# que supported() fait ajouter.
+COGNEE_BASE_CAPABILITIES = ("session_summary_v1", "context_usage_v1")
+COGNEE_CAPTURE_CAPABILITY = "capture_idempotency_v1"
+COGNEE_DEFAULT_CAPABILITIES = COGNEE_BASE_CAPABILITIES + (
+    COGNEE_CAPTURE_CAPABILITY,)
+
+
+def cognee_health(status="ready", health="healthy", version="1.6.12",
+                  capabilities=COGNEE_DEFAULT_CAPABILITIES):
+    """
+    Le document de GET /health : les quatre clés du dict que le handler passe
+    à JSONResponse, dans son ordre, sérialisées compact comme Starlette le
+    fait.
+    """
+    return json.dumps({"status": status, "health": health, "version": version,
+                       "capabilities": list(capabilities)},
+                      separators=(",", ":"))
+
+
+# Verbatim, instance 1.6.12 par défaut : GET /health, 200.
+COGNEE_HEALTH_BODY = cognee_health()
+# Verbatim, instance 1.6.12 lancée avec CACHING=false : GET /health, 200.
+COGNEE_NO_CACHE_BODY = cognee_health(capabilities=COGNEE_BASE_CAPABILITIES)
+# Verbatim, première instance, répertoire de données rendu non inscriptible :
+# GET /health, 503.
+COGNEE_UNHEALTHY_BODY = cognee_health(status="not ready", health="unhealthy")
+# Verbatim, première instance, pyproject.toml posé à côté du paquet : GET
+# /health, 200.
+COGNEE_LOCAL_BODY = cognee_health(version="1.6.12-local")
+
+# Verbatim, première instance : GET /.
+COGNEE_ROOT_BODY = '{"message":"Hello, World, I am alive!"}'
+# Verbatim, première instance : GET /api/v1/datasets sans identifiant, 401 —
+# le même corps sur /api/v1/settings et sur POST /api/v1/search.
+COGNEE_UNAUTHORIZED_BODY = (
+    '{"detail":"Authentication required (auth posture: default (no env vars '
+    'set)). For single-user local use, set ENABLE_BACKEND_ACCESS_CONTROL='
+    'false and restart. To keep authentication and log in instead, set '
+    'DEFAULT_USER_PASSWORD to make the default account loginable — see '
+    'docs/minimal-docker-compose.md."}')
+# Verbatim, première instance : GET /nope/xyz, puis POST /health.
+COGNEE_NOT_FOUND_BODY = '{"detail":"Not Found"}'
+COGNEE_METHOD_NOT_ALLOWED_BODY = '{"detail":"Method Not Allowed"}'
+
+
+def cognee_component(status, provider, response_time_ms, details):
+    return {"status": status, "provider": provider,
+            "response_time_ms": response_time_ms, "details": details}
+
+
+# Verbatim, première instance : GET /health/detailed, 503 — health_status.
+# model_dump(), les quatre composants critiques puis les deux que le mode
+# détaillé ajoute. Le fournisseur de LLM de la réplique pointait sur un port
+# fermé de la boucle locale, d'où les deux « degraded » et leurs délais.
+COGNEE_DETAILED_BODY = json.dumps({
+    "status": "degraded",
+    "timestamp": "2026-12-11T08:13:50.419009+00:00",
+    "version": "1.6.12",
+    "uptime": 90,
+    "components": {
+        "relational_db": cognee_component(
+            "healthy", "sqlite", 25, "Connection successful"),
+        "vector_db": cognee_component(
+            "healthy", "lancedb", 0, "Index accessible"),
+        "graph_db": cognee_component(
+            "healthy", "ladybug", 5, "Schema validated"),
+        "file_storage": cognee_component(
+            "healthy", "local", 3, "Storage accessible"),
+        "llm_provider": cognee_component(
+            "degraded", "unknown", 30088,
+            "API check failed: LLM connection test timed out after 30s. "
+            "Check that your LLM endpoint is reachable and responding. Set "
+            "COGNEE_SKIP_CONNECTION_TEST=true to bypass this check."),
+        "embedding_service": cognee_component(
+            "degraded", "unknown", 40173,
+            "Embedding test failed: Embedding connection test timed out "
+            "after 30s. Check that your embedding endpoint is reachable. Set "
+            "COGNEE_SKIP_CONNECTION_TEST=true to bypass this check."),
+    },
+}, separators=(",", ":"))
+
+# Ce que GET /health rendait jusqu'à la v1.6.10 : le même dict sans sa
+# quatrième clé — lu dans le handler de cette étiquette, non relevé sur une
+# réplique.
+COGNEE_PRE_1_6_11_BODY = (
+    '{"status":"ready","health":"healthy","version":"1.6.10"}')
+# Le chemin d'exception du handler, 503 — lu dans le code, non relevé.
+COGNEE_FAILURE_PATH_BODY = (
+    '{"status":"not ready","reason":"health check failed"}')
+
+# Une capacité de plus, comme le handler en a déjà ajouté une : le nom est
+# inventé, la forme est celle qu'une version suivante donnerait à la liste.
+COGNEE_LATER_CAPABILITY_BODY = cognee_health(
+    capabilities=COGNEE_DEFAULT_CAPABILITIES + ("capability_to_come_v1",))
+# Une construction sans métadonnée de paquet : le dernier repli de
+# get_cognee_version().
+COGNEE_UNKNOWN_VERSION_BODY = cognee_health(version="unknown")
+# « degraded » est une valeur de l'énumération que le mode non détaillé
+# n'écrit pas aujourd'hui — ses quatre contrôles rendent healthy ou unhealthy.
+COGNEE_DEGRADED_BODY = cognee_health(health="degraded")
+
+# Un intermédiaire qui réindente.
+COGNEE_REINDENTED_BODY = (
+    "\n" + json.dumps(json.loads(COGNEE_HEALTH_BODY), indent=2) + "\n")
+# Une supervision qui recopie la réponse sous une clé à elle.
+COGNEE_COMPOSITE_BODY = '{"checked_at":0,"cognee":' + COGNEE_HEALTH_BODY + "}"
+# La charge utile entière derrière une clé qui n'est pas la sienne.
+COGNEE_LEADING_KEY_BODY = '{"service":"memory",' + COGNEE_HEALTH_BODY[1:]
+# Le document cité dans une valeur de chaîne, puis dans une page.
+COGNEE_QUOTED_IN_JSON_BODY = json.dumps(
+    {"body": COGNEE_HEALTH_BODY}, separators=(",", ":"))
+COGNEE_QUOTED_IN_HTML_BODY = (
+    "<html><body><pre>" + COGNEE_HEALTH_BODY + "</pre></body></html>")
+# Un seul des deux littéraux, puis le couple inversé, séparé, et précédé.
+COGNEE_SINGLE_CAPABILITY_BODY = cognee_health(
+    capabilities=COGNEE_BASE_CAPABILITIES[:1])
+COGNEE_SWAPPED_COUPLE_BODY = cognee_health(
+    capabilities=COGNEE_BASE_CAPABILITIES[::-1])
+COGNEE_SPLIT_COUPLE_BODY = cognee_health(capabilities=(
+    COGNEE_BASE_CAPABILITIES[0], COGNEE_CAPTURE_CAPABILITY,
+    COGNEE_BASE_CAPABILITIES[1]))
+COGNEE_DETACHED_COUPLE_BODY = cognee_health(
+    capabilities=(COGNEE_CAPTURE_CAPABILITY,) + COGNEE_BASE_CAPABILITIES)
+# Les deux littéraux dans une chaîne, et non dans une liste.
+COGNEE_CAPABILITIES_AS_STRING_BODY = (
+    '{"status":"ready","health":"healthy","version":"1.6.12",'
+    '"capabilities":"session_summary_v1,context_usage_v1"}')
+# Le couple sous une clé homonyme, plus loin que la liste que l'en-tête ouvre.
+COGNEE_NESTED_COUPLE_BODY = (
+    '{"status":"ready","health":"healthy","version":"1.6.12",'
+    '"capabilities":["chat"],"upstream":{"capabilities":'
+    '["session_summary_v1","context_usage_v1"]}}')
+# Les quatre clés d'un autre service : mêmes noms, autres capacités.
+OTHER_CAPABILITIES_HEALTH_BODY = (
+    '{"status":"ready","health":"healthy","version":"3.0.2",'
+    '"capabilities":["chat","embeddings"]}')
+# Les valeurs que le handler n'écrit pas : un autre vocabulaire d'état.
+COGNEE_FOREIGN_STATUS_BODY = cognee_health(status="ok")
+COGNEE_FOREIGN_HEALTH_BODY = cognee_health(health="green")
+# Le refus d'un proxy placé devant l'instance.
+COGNEE_PROXY_DENIED_BODY = (
+    '<html><head><title>401 Authorization Required</title></head>'
+    '<body><center><h1>401 Authorization Required</h1></center></body></html>')
+
+
+def cognee_block():
+    doc = load(COGNEE_TEMPLATE)
+    blocks = [b for b in (doc.get("http") or [])
+              if "{{BaseURL}}%s" % COGNEE_ROUTE in (b.get("path") or [])]
+    assert blocks, "le template ne lit pas GET /health"
+    return blocks[0]
+
+
+def cognee_fires(body, status=200):
+    """
+    Sémantique nuclei d'un bloc à une seule requête : chaque matcher est évalué
+    contre la part qu'il déclare, et matchers-condition les joint.
+    """
+    block = cognee_block()
+
+    verdicts = []
+    for matcher in block.get("matchers") or []:
+        if matcher.get("type") == "status":
+            verdicts.append(status in (matcher.get("status") or []))
+        else:
+            assert matcher.get("part") == "body", matcher
+            verdicts.append(body_matcher_hits(matcher, body))
+    assert verdicts, "bloc sans matcher"
+
+    if block.get("matchers-condition") == "or":
+        return any(verdicts)
+    return all(verdicts)
+
+
+def test_cognee_fixtures_hold_the_bodies_read_on_the_instance():
+    for body, size, digest in (
+            (COGNEE_HEALTH_BODY, 138,
+             "5574952e7fdb9198b14a6a93f65cb133c0afeb85226acf8bb32d79117f8f9552"),
+            (COGNEE_NO_CACHE_BODY, 113,
+             "389ceb37ad29cd17610c1880955928031eec1e799390049fdf47f9b23dd7ab18"),
+            (COGNEE_UNHEALTHY_BODY, 144,
+             "830763d834b1ed0ba87a712069f8d837f8af8b83b548bb14552b5ed3bb13466b"),
+            (COGNEE_LOCAL_BODY, 144,
+             "94feb3a98ca8858489d0b87fa539ab4a48d7f68ca08d7578dd986fc1b50fefa5"),
+            (COGNEE_ROOT_BODY, 39,
+             "2a58f7dc771695d932298eeb077830a2f350c49137ed4df8b270f990c1a55afc"),
+            (COGNEE_UNAUTHORIZED_BODY, 306,
+             "a0cde7e4571cb98072895cb5c6e3d5d09f25e4f494aafb45dc2d971c45c10939"),
+            (COGNEE_NOT_FOUND_BODY, 22,
+             "37ec4665a8102d115ffd1ac20dae94c98b4dac64b0c1a68228aa2a531caeb35d"),
+            (COGNEE_METHOD_NOT_ALLOWED_BODY, 31,
+             "83c09ba9a8daedb136f90b17a294caa90ad471a016e430df6e229acb5a81e100"),
+            (COGNEE_DETAILED_BODY, 1090,
+             "9d561bdcce32808c3275f432af2ad4efe46168db3bbfc980d0c2dd2abb86178b")):
+        assert len(body.encode()) == size, "la taille relevée sur l'instance"
+        assert hashlib.sha256(body.encode()).hexdigest() == digest, (
+            "le corps n'est plus, octet pour octet, celui que l'instance a "
+            "rendu")
+
+    assert list(json.loads(COGNEE_HEALTH_BODY)) == [
+        "status", "health", "version", "capabilities"], (
+        "l'ordre du dict que le handler passe à JSONResponse")
+    assert json.loads(COGNEE_HEALTH_BODY)["capabilities"] == [
+        "session_summary_v1", "context_usage_v1", "capture_idempotency_v1"], (
+        "trois capacités sur une instance par défaut : le cache de session y "
+        "est actif sur sqlite, et supported() fait ajouter la troisième")
+    assert json.loads(COGNEE_NO_CACHE_BODY)["capabilities"] == [
+        "session_summary_v1", "context_usage_v1"], (
+        "CACHING=false ramène la liste aux deux littéraux du handler")
+    unhealthy = json.loads(COGNEE_UNHEALTHY_BODY)
+    assert (unhealthy["status"], unhealthy["health"]) == (
+        "not ready", "unhealthy")
+    assert unhealthy["version"] == "1.6.12" and unhealthy["capabilities"] == (
+        json.loads(COGNEE_HEALTH_BODY)["capabilities"]), (
+        "l'instance en panne garde sa version et ses capacités")
+
+    detailed = json.loads(COGNEE_DETAILED_BODY)
+    assert list(detailed) == ["status", "timestamp", "version", "uptime",
+                              "components"], "les champs de HealthResponse"
+    assert list(detailed["components"]) == [
+        "relational_db", "vector_db", "graph_db", "file_storage",
+        "llm_provider", "embedding_service"]
+    assert all(list(component) == ["status", "provider", "response_time_ms",
+                                   "details"]
+               for component in detailed["components"].values()), (
+        "les champs de ComponentHealth")
+    assert "capabilities" not in detailed, (
+        "le document détaillé ne porte pas la liste : c'est /health qui nomme "
+        "le produit")
+    assert min(detailed["components"][name]["response_time_ms"]
+               for name in ("llm_provider", "embedding_service")) >= 30000, (
+        "les deux essais du mode détaillé ont tenu leur délai de trente "
+        "secondes : c'est l'appel que le template s'interdit")
+
+    assert list(json.loads(COGNEE_PRE_1_6_11_BODY)) == [
+        "status", "health", "version"]
+    assert list(json.loads(COGNEE_FAILURE_PATH_BODY)) == ["status", "reason"]
+    assert json.loads(COGNEE_REINDENTED_BODY) == json.loads(COGNEE_HEALTH_BODY)
+    assert COGNEE_REINDENTED_BODY != COGNEE_HEALTH_BODY
+    for body in (COGNEE_COMPOSITE_BODY, COGNEE_LEADING_KEY_BODY,
+                 COGNEE_QUOTED_IN_JSON_BODY, COGNEE_SINGLE_CAPABILITY_BODY,
+                 COGNEE_SWAPPED_COUPLE_BODY, COGNEE_SPLIT_COUPLE_BODY,
+                 COGNEE_DETACHED_COUPLE_BODY,
+                 COGNEE_CAPABILITIES_AS_STRING_BODY, COGNEE_NESTED_COUPLE_BODY,
+                 OTHER_CAPABILITIES_HEALTH_BODY, COGNEE_FOREIGN_STATUS_BODY,
+                 COGNEE_FOREIGN_HEALTH_BODY):
+        assert json.loads(body) != json.loads(COGNEE_HEALTH_BODY)
+
+
+def test_cognee_probe_reads_health_and_never_the_detailed_route():
+    doc = load(COGNEE_TEMPLATE)
+    assert request_routes(doc) == {("GET", COGNEE_ROUTE)}, (
+        "le template ne lit que GET /health : /health/detailed ferait appeler "
+        "le LLM et le modèle de plongement de l'exploitant à chaque requête, "
+        "la racine rend un message que rien ne rattache à cognee, et les "
+        "routes /api/v1/ rendent un 401 — ou, là où l'exploitant les a "
+        "ouvertes, liraient la mémoire des agents")
+    assert len(doc["http"]) == 1
+    block = cognee_block()
+    assert str(block.get("method", "GET")).upper() == "GET"
+    assert block.get("path") == ["{{BaseURL}}%s" % COGNEE_ROUTE], (
+        "sans barre finale : /health/ rend un 307 vers /health, que nuclei ne "
+        "suit pas")
+    assert not block.get("body") and not block.get("raw")
+    assert not block.get("headers"), (
+        "aucun en-tête : c'est l'accès anonyme direct qui est constaté")
+    assert not block.get("redirects") and not block.get("host-redirects")
+
+    info = doc["info"]
+    meta = info.get("metadata") or {}
+    assert meta.get("max-request") == 1
+    assert meta.get("vendor") == "topoteretes"
+    assert meta.get("product") == "cognee"
+    assert info["severity"] == "medium", (
+        "medium : la sonde établit l'instance, sa version et son état, pas un "
+        "accès à la mémoire — les routes de données rendent un 401 par défaut")
+    description = re.sub(r"\s+", " ", info["description"])
+    for marker in ('@health_router.get("", response_model=dict)',
+                   'prefix="/health"',
+                   'capabilities = ["session_summary_v1", "context_usage_v1"]',
+                   COGNEE_CAPTURE_CAPABILITY, COGNEE_HEALTH_BODY,
+                   "optional=not REQUIRE_AUTHENTICATION", "v1.6.11",
+                   "GET /health/detailed", "test_llm_connection()",
+                   'start_api_server(host: str = "0.0.0.0", port: int = 8000)',
+                   "8000:8000"):
+        assert marker in description, f"la description perd {marker}"
+    impact = re.sub(r"\s+", " ", info["impact"])
+    for marker in ("GET /health/detailed", "401",
+                   "ENABLE_BACKEND_ACCESS_CONTROL=false", "get_default_user()",
+                   "REQUIRE_AUTHENTICATION=false seul n'y suffit pas",
+                   "DEFAULT_USER_PASSWORD=${DEFAULT_USER_PASSWORD:-"
+                   "default_password}"):
+        assert marker in impact, f"l'impact perd {marker}"
+    remediation = re.sub(r"\s+", " ", info["remediation"])
+    for marker in ("127.0.0.1:8000:8000", "BIND_ADDRESS=127.0.0.1",
+                   "HTTP_API_HOST=127.0.0.1", "/health/detailed",
+                   "ENABLE_BACKEND_ACCESS_CONTROL", "CORS_ALLOWED_ORIGINS"):
+        assert marker in remediation, f"la remédiation perd {marker}"
+
+
+def test_cognee_matcher_rests_on_the_capability_couple_not_on_the_status():
+    block = cognee_block()
+    assert block.get("matchers-condition") == "and"
+    matchers = block.get("matchers") or []
+    assert [m.get("type") for m in matchers] == ["regex"], (
+        "un seul matcher, sur le corps : 200 et 503 portent le même document, "
+        "donc le statut n'écarte rien que le corps n'écarte déjà")
+    expressions = matchers[0].get("regex") or []
+    assert len(expressions) == 1, (
+        "une seule expression : le couple doit ouvrir la liste que l'en-tête "
+        "ouvre, ce que deux expressions jointes ne diraient pas")
+    assert expressions[0].startswith("^"), (
+        "l'ancrage sur l'ouverture du corps est ce qui dit que l'instance a "
+        "répondu d'elle-même")
+    assert all(literal in expressions[0]
+               for literal in COGNEE_BASE_CAPABILITIES), (
+        "la signature tient aux deux littéraux que le handler écrit en dur")
+    assert COGNEE_CAPTURE_CAPABILITY not in expressions[0], (
+        "la troisième capacité dépend du cache de session : l'exiger raterait "
+        "l'instance lancée avec CACHING=false")
+
+    for body, why in (
+            (COGNEE_HEALTH_BODY, "l'instance par défaut, à trois capacités"),
+            (COGNEE_NO_CACHE_BODY,
+             "l'instance au cache coupé, dont la liste se ferme sur le couple"),
+            (COGNEE_UNHEALTHY_BODY,
+             "l'instance en panne, qui garde sa version et ses capacités"),
+            (COGNEE_LOCAL_BODY, "l'instance lancée depuis un arbre de sources"),
+            (COGNEE_UNKNOWN_VERSION_BODY, "une version « unknown »"),
+            (COGNEE_DEGRADED_BODY,
+             "« degraded », troisième valeur de l'énumération"),
+            (COGNEE_LATER_CAPABILITY_BODY, "une capacité ajoutée à la suite"),
+            (COGNEE_REINDENTED_BODY, "le document réindenté"),
+            (COGNEE_HEALTH_BODY + "\n", "le corps suivi d'un saut de ligne")):
+        assert cognee_fires(body), f"le template ne reconnaît pas {why}"
+
+    for body in (COGNEE_HEALTH_BODY, COGNEE_UNHEALTHY_BODY):
+        for status in (200, 203, 503):
+            assert cognee_fires(body, status=status), (
+                "le template dépend du statut alors qu'aucun matcher n'est "
+                f"censé le lire — {status}")
+
+    for body, why in (
+            ("", "un corps vide"),
+            ("{}", "un objet vide"),
+            (COGNEE_ROOT_BODY, "le message de la racine"),
+            (COGNEE_UNAUTHORIZED_BODY, "le 401 d'une route de données"),
+            (COGNEE_NOT_FOUND_BODY, "le 404 d'un chemin inconnu"),
+            (COGNEE_METHOD_NOT_ALLOWED_BODY, "le 405 de la route"),
+            (COGNEE_DETAILED_BODY, "le document détaillé, sans capacités"),
+            (COGNEE_PROXY_DENIED_BODY, "le refus d'un proxy"),
+            (COGNEE_COMPOSITE_BODY, "une supervision qui le recopie"),
+            (COGNEE_LEADING_KEY_BODY, "une clé ajoutée devant"),
+            (COGNEE_QUOTED_IN_JSON_BODY, "le document cité en chaîne"),
+            (COGNEE_QUOTED_IN_HTML_BODY, "une page HTML qui le cite"),
+            (COGNEE_SINGLE_CAPABILITY_BODY, "un seul des deux littéraux"),
+            (COGNEE_SWAPPED_COUPLE_BODY, "le couple inversé"),
+            (COGNEE_SPLIT_COUPLE_BODY, "le couple séparé par une capacité"),
+            (COGNEE_DETACHED_COUPLE_BODY,
+             "le couple qui n'ouvre pas la liste"),
+            (COGNEE_CAPABILITIES_AS_STRING_BODY,
+             "des capacités qui ne sont pas une liste"),
+            (COGNEE_NESTED_COUPLE_BODY,
+             "le couple sous une clé homonyme, plus loin dans le document"),
+            (OTHER_CAPABILITIES_HEALTH_BODY,
+             "les quatre clés d'un service aux autres capacités"),
+            (COGNEE_FOREIGN_STATUS_BODY, "un status hors de l'énumération"),
+            (COGNEE_FOREIGN_HEALTH_BODY, "un health hors de l'énumération")):
+        assert not cognee_fires(body), f"le template conclut sur {why}"
+
+    # Collisions : les sondes de santé que le pack lit déjà, dans les deux
+    # sens — six d'entre elles sur ce même chemin /health.
+    for other_body, other_name in (
+            (MINERU_HEALTH_BODY, "mineru"),
+            (MINERU_OTHER_HEALTH_BODY, "une santé versionnée quelconque"),
+            (LSML_OPEN_BODY, "label-studio-ml-backend"),
+            (LIGHTRAG_HEALTH_BODY, "lightrag"),
+            (DYNAMO_HEALTH_BODY, "dynamo"),
+            (PRESIDIO_HEALTH_BODY, "presidio"),
+            (TABBY_HEALTH_BODY, "tabby"),
+            (VERBA_HEALTH_BODY, "verba"),
+            (LANGFUSE_HEALTH_BODY, "langfuse"),
+            (LANGFUSE_OTHER_HEALTH_BODY, "une santé « ok » versionnée"),
+            (LETTA_HEALTH_BODY, "letta"),
+            (OPENCODE_HEALTH_BODY, "opencode"),
+            (KOKORO_HEALTH_BODY, "un « healthy » seul"),
+            (OTHER_HEALTH_BODY, "une santé avec commit et uptime"),
+            (OTHER_VERSIONED_HEALTH_BODY, "une santé avec version d'API")):
+        assert not cognee_fires(other_body), (
+            f"le template conclut sur {other_name}")
+    for body in (COGNEE_HEALTH_BODY, COGNEE_NO_CACHE_BODY,
+                 COGNEE_UNHEALTHY_BODY):
+        assert not mineru_fires(body=body), (
+            "le template MinerU conclut sur une instance cognee")
+        assert not lsml_fires(body=body), (
+            "le template Label Studio ML conclut sur une instance cognee")
+        assert not lightrag_fires(health=(200, body)), (
+            "le template LightRAG conclut sur une instance cognee")
+        assert not dynamo_fires(health=(200, body)), (
+            "le template Dynamo conclut sur une instance cognee")
+        assert not presidio_fires(health=(200, body)), (
+            "le template Presidio conclut sur une instance cognee")
+        assert not tabby_fires(body=body), (
+            "le template Tabby conclut sur une instance cognee")
+        assert not verba_fires(body=body), (
+            "le template Verba conclut sur une instance cognee")
+        assert not langfuse_fires(body=body), (
+            "le template Langfuse conclut sur une instance cognee")
+        assert not letta_fires(health_body=body), (
+            "le template Letta conclut sur une instance cognee")
+
+
+def test_cognee_does_not_claim_what_the_document_cannot_establish():
+    """
+    Les deux silences assumés, et ce test est là pour que le jour où l'un
+    bouge, il bouge sciemment.
+
+    Jusqu'à la v1.6.10 le handler ne rend que status, health et version : trois
+    clés et deux mots — « ready », « healthy » — que n'importe quelle sonde de
+    santé écrit. Le template se tait sur ces instances plutôt que de nommer un
+    produit sur un vocabulaire commun.
+
+    Et le chemin d'exception du handler — le contrôleur de santé lui-même en
+    échec — rend un 503 sans version ni capacités : rien n'y désigne cognee.
+    """
+    assert not cognee_fires(COGNEE_PRE_1_6_11_BODY), (
+        "le template reconnaît le document à trois clés d'avant la v1.6.11 : "
+        "il ne lui reste alors que « ready » et « healthy », qui ne désignent "
+        "aucun produit")
+    assert not cognee_fires(
+            '{"status":"ready","health":"healthy","version":"2.4.1"}'), (
+        "le template conclut sur le trio status, health, version d'un service "
+        "quelconque")
+    assert not cognee_fires(COGNEE_FAILURE_PATH_BODY, status=503), (
+        "le template conclut sur le chemin d'exception, qui ne porte ni "
+        "version ni capacités")
+
+
+def test_cognee_extracts_the_version_and_nothing_else():
+    extractors = cognee_block().get("extractors") or []
+    assert [(e.get("type"), e.get("part"), e.get("name"), e.get("json"))
+            for e in extractors] == [("json", "body", "version",
+                                      [".version"])], (
+        "un seul extracteur, donc une ligne de résultat par instance : la "
+        "version est ce qui se compare aux avis du dépôt ; health vaut "
+        "« healthy » sur à peu près toutes, et les capacités sont des "
+        "littéraux que le matcher fixe déjà")
+
+
+@pytest.mark.skipif(shutil.which("nuclei") is None, reason="nuclei absent")
+def test_cognee_matcher_compiles_and_fires_against_a_live_server():
+    """
+    `cognee_fires` rejoue le matcher en Python : seul un scan contre un vrai
+    serveur dit que le moteur de nuclei lit l'expression pareil, qu'il n'émet
+    qu'un GET sur /health — jamais /health/detailed, qui ferait appeler le LLM
+    de l'exploitant —, et qu'aucune des sondes du pack qui lisent ce même
+    chemin ne conclut sur une instance cognee.
+
+    Le serveur de test rend ce que l'instance a rendu. Le template et le pack
+    entier ont aussi été lancés le 2026-12-11 contre l'instance elle-même,
+    cognee 1.6.12 : seul ce template conclut, une fois, avec « 1.6.12 », et le
+    journal de l'instance ne porte aucun appel à /health/detailed venu du scan.
+    """
+    data_routes = ("/api/v1/datasets", "/api/v1/settings", "/api/v1/search")
+
+    def scan(payload, status=200, templates=COGNEE_TEMPLATE):
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                length = int(self.headers.get("content-length") or 0)
+                if length:
+                    self.rfile.read(length)
+                seen.append((self.command, self.path,
+                             self.headers.get("Cookie"),
+                             self.headers.get("Authorization")))
+                path = self.path.split("?", 1)[0]
+                reading = self.command in ("GET", "HEAD")
+                if path in data_routes:
+                    self.reply(401, COGNEE_UNAUTHORIZED_BODY)
+                elif path not in (COGNEE_ROUTE, COGNEE_DETAILED_ROUTE, "/"):
+                    self.reply(404, COGNEE_NOT_FOUND_BODY)
+                elif not reading:
+                    self.reply(405, COGNEE_METHOD_NOT_ALLOWED_BODY)
+                elif path == COGNEE_ROUTE:
+                    self.reply(status, payload)
+                elif path == COGNEE_DETAILED_ROUTE:
+                    self.reply(503, COGNEE_DETAILED_BODY)
+                else:
+                    self.reply(200, COGNEE_ROOT_BODY)
+
+            do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = do_GET
+            do_OPTIONS = do_GET
+
+            def reply(self, code, body):
+                data = body.encode()
+                self.send_response_only(code)
+                self.send_header("server", "uvicorn")
+                self.send_header("content-length", str(len(data)))
+                self.send_header("content-type", "application/json")
+                self.send_header("vary", "Origin")
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+
+        class Server(http.server.ThreadingHTTPServer):
+            # Sous le pack entier, nuclei ouvre plus de connexions à la fois
+            # que la file d'attente par défaut (5) n'en garde.
+            request_queue_size = 128
+            daemon_threads = True
+
+        server = Server(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            r = subprocess.run(
+                ["nuclei", "-t", templates,
+                 "-u", "http://127.0.0.1:%d" % server.server_port,
+                 "-duc", "-auth=false", "-jsonl", "-silent", "-omit-raw"],
+                capture_output=True, text=True, timeout=180,
+                stdin=subprocess.DEVNULL,
+            )
+        finally:
+            server.shutdown()
+            server.server_close()
+        assert r.returncode == 0, r.stdout + r.stderr
+        lines = [json.loads(line) for line in r.stdout.splitlines()
+                 if line.strip()]
+        return seen, [(item.get("template-id"),
+                       sorted(item.get("extracted-results") or []))
+                      for item in lines]
+
+    seen, hits = scan(COGNEE_HEALTH_BODY)
+    assert seen == [("GET", COGNEE_ROUTE, None, None)], (
+        f"un GET sur /health, sans cookie ni autorisation — {seen}")
+    assert hits == [("cognee-health-exposed", ["1.6.12"])], hits
+
+    for payload, status, version in (
+            (COGNEE_NO_CACHE_BODY, 200, "1.6.12"),
+            (COGNEE_UNHEALTHY_BODY, 503, "1.6.12"),
+            (COGNEE_LOCAL_BODY, 200, "1.6.12-local"),
+            (COGNEE_UNKNOWN_VERSION_BODY, 200, "unknown"),
+            (COGNEE_LATER_CAPABILITY_BODY, 200, "1.6.12"),
+            (COGNEE_REINDENTED_BODY, 200, "1.6.12")):
+        seen, hits = scan(payload, status=status)
+        assert hits == [("cognee-health-exposed", [version])], (
+            payload[:80], hits)
+        assert not any(command != "GET" or path != COGNEE_ROUTE
+                       for command, path, _, _ in seen), seen
+
+    for payload, status in (
+            (COGNEE_PRE_1_6_11_BODY, 200),
+            (COGNEE_FAILURE_PATH_BODY, 503),
+            (COGNEE_ROOT_BODY, 200),
+            (COGNEE_UNAUTHORIZED_BODY, 401),
+            (COGNEE_NOT_FOUND_BODY, 404),
+            (COGNEE_DETAILED_BODY, 503),
+            (COGNEE_COMPOSITE_BODY, 200),
+            (COGNEE_LEADING_KEY_BODY, 200),
+            (COGNEE_SWAPPED_COUPLE_BODY, 200),
+            (COGNEE_DETACHED_COUPLE_BODY, 200),
+            (COGNEE_NESTED_COUPLE_BODY, 200),
+            (COGNEE_CAPABILITIES_AS_STRING_BODY, 200),
+            (OTHER_CAPABILITIES_HEALTH_BODY, 200)):
+        _, hits = scan(payload, status=status)
+        assert hits == [], (payload[:80], hits)
+
+    # Le pack entier contre le même serveur, sain puis en panne : seul ce
+    # template conclut, et personne ne demande le document détaillé.
+    for payload, status in ((COGNEE_HEALTH_BODY, 200),
+                            (COGNEE_UNHEALTHY_BODY, 503)):
+        seen, hits = scan(payload, status=status, templates=TEMPLATES_DIR)
+        assert [template for template, _ in hits] == [
+            "cognee-health-exposed"], hits
+        assert not any(path.split("?", 1)[0] == COGNEE_DETAILED_ROUTE
+                       for _, path, _, _ in seen), (
+            "une sonde du pack demande /health/detailed, et fait payer à "
+            "l'exploitant un appel à son LLM")

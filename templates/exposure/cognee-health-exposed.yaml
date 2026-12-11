@@ -1,0 +1,215 @@
+id: cognee-health-exposed
+
+info:
+  name: Cognee - Unauthenticated Health Endpoint Version and Capability Disclosure
+  author: popy21
+  severity: medium
+  description: |
+    Cognee (topoteretes/cognee — l'encart du dépôt : « Cognee is the
+    open-source agent memory SDK. ») est un moteur de mémoire pour agents : il
+    ingère des documents, en tire un graphe de connaissances et des index
+    vectoriels, et les sert par une API FastAPI, `cognee/api/client.py`.
+    Cette API porte une authentification, active par défaut, et les routes de
+    données ne sont pas ce que ce template signale.
+    `cognee/modules/users/methods/get_authenticated_user.py` lit la posture
+    dans l'environnement — « enable_access_control = True if access_value is
+    None else access_value », puis « require_authentication =
+    enable_access_control » tant que REQUIRE_AUTHENTICATION n'est pas posé —
+    et en tire « fastapi_users.current_user(active=True, optional=not
+    REQUIRE_AUTHENTICATION) ». Sans aucune variable, GET /api/v1/datasets rend
+    à l'anonyme un 401 dont le détail s'ouvre sur « Authentication required
+    (auth posture: default (no env vars set)). ».
+    La route de santé est montée hors de cette dépendance. client.py l'inclut
+    par « app.include_router(get_health_router(), prefix="/health",
+    tags=["health"]) », et le routeur
+    (`cognee/api/v1/health/routers/get_health_router.py`) déclare
+    « @health_router.get("", response_model=dict) » sans aucun Depends : le
+    schéma OpenAPI de l'instance ne lui associe aucun schéma de sécurité, là
+    où /api/v1/datasets porte BearerAuth et ApiKeyAuth. Le handler rend
+    « content={"status": "ready" if status_code == 200 else "not ready",
+    "health": health_status.status, "version": health_status.version,
+    "capabilities": capabilities} ». `health` est l'énumération HealthStatus —
+    « healthy », « degraded », « unhealthy » — et le statut HTTP vaut 503
+    quand elle vaut « unhealthy », 200 sinon. `version` est ce que rend
+    get_cognee_version() (`cognee/version.py`) : la version du paquet
+    installé, la même suffixée de « -local » quand un pyproject.toml voisine
+    le paquet — un arbre de sources —, ou « unknown ».
+    `capabilities` est ce qui nomme le produit. Le handler écrit en dur
+    « capabilities = ["session_summary_v1", "context_usage_v1"] », puis y
+    ajoute CAPABILITY — « capture_idempotency_v1 »
+    (`cognee/infrastructure/session/capture.py`) — quand supported() est vrai,
+    c'est-à-dire quand le cache de session est actif sur un backend sqlite,
+    turso ou postgres. C'est le réglage livré (« caching: bool = True »,
+    cache_backend « sqlite ») : la liste a trois éléments sur une instance par
+    défaut, deux quand le cache est coupé ou confié à Redis.
+    Relevé le 2026-12-11 sur une instance réelle — cognee 1.6.12 installé
+    depuis PyPI, « uvicorn cognee.api.client:app » sur la boucle locale,
+    aucune variable d'authentification posée. GET /health rend 200,
+    application/json, 138 octets :
+    {"status":"ready","health":"healthy","version":"1.6.12","capabilities":["session_summary_v1","context_usage_v1","capture_idempotency_v1"]}
+    Avec CACHING=false, 113 octets et la liste à deux éléments. Avec un
+    pyproject.toml posé à côté du paquet, « "version":"1.6.12-local" ». Et le
+    répertoire de données rendu non inscriptible, le même appel rend 503 et
+    144 octets — « "status":"not ready","health":"unhealthy" », avec la même
+    version et les mêmes capacités : une instance en panne se nomme autant
+    qu'une instance saine, et c'est pourquoi le statut HTTP n'entre pas dans
+    le matcher. Seul le chemin d'exception du handler ne dit rien —
+    « {"status": "not ready", "reason": "health check failed"} », lu dans le
+    code et non relevé : ni version ni capacités.
+    Deux limites, assumées. La clé `capabilities` entre dans le handler avec
+    le commit 7771761b0d du 2026-10-13 et n'est livrée qu'à partir de
+    l'étiquette v1.6.11 (2026-11-26) : jusqu'à la v1.6.10 le document n'a que
+    status, health et version — trois clés que n'importe quelle sonde de santé
+    écrit — et le template se tait. Et GET /health/detailed, servi sans plus
+    de contrôle, n'est pas interrogé : en mode détaillé le contrôleur appelle
+    test_llm_connection() et test_embedding_connection(), soit une complétion
+    et un plongement réels chez le fournisseur de l'exploitant.
+    L'écoute est publique sans geste : « start_api_server(host: str =
+    "0.0.0.0", port: int = 8000) », entrypoint.sh lie gunicorn à
+    « ${BIND_ADDRESS:-"0.0.0.0"} » sur « ${HTTP_PORT:-8000} », et le
+    docker-compose.yml du dépôt publie « 8000:8000 ».
+  impact: |
+    Un appelant anonyme obtient, en une lecture et sans identifiant, la
+    confirmation qu'une plateforme de mémoire d'agents cognee répond à cette
+    adresse, sa version exacte, l'état de ses composants de stockage —
+    `health` agrège la base relationnelle, la base vectorielle, la base de
+    graphe et le stockage de fichiers — et, par la troisième capacité, le fait
+    que le cache de session y tourne sur un backend SQL. La version se compare
+    aux avis du dépôt sans rien deviner ; « -local » dit en plus une instance
+    lancée depuis un arbre de sources.
+    Sur le même hôte, GET /health/detailed rend au même appelant le détail par
+    composant. Relevé sur l'instance : relational_db « sqlite », vector_db
+    « lancedb », graph_db « ladybug », file_storage « local », llm_provider et
+    embedding_service, chacun avec status, provider, response_time_ms et
+    details, plus timestamp et uptime — 1090 octets. Les erreurs y sont
+    recopiées telles que le pilote les écrit (« Connection failed: … »), et
+    chaque appel fait payer à l'exploitant une complétion et un plongement de
+    test : c'est une route anonyme qui consomme du LLM.
+    Le constat s'arrête là, et c'est ce qui le borne à medium : /api/v1/add,
+    /api/v1/search, /api/v1/datasets et /api/v1/settings — relevées une à une
+    sur l'instance — passent par get_authenticated_user, qui refuse l'anonyme
+    par un 401 dans la posture par défaut. Elles ne basculent que si
+    l'exploitant a posé ENABLE_BACKEND_ACCESS_CONTROL=false : l'appel sans
+    jeton y est alors servi au nom de l'utilisateur par défaut, par
+    get_default_user().
+    REQUIRE_AUTHENTICATION=false seul n'y suffit pas — le code l'écarte et
+    force l'authentification tant que le contrôle d'accès est actif. Reste le
+    compte par défaut : le docker-compose.yml du dépôt pose
+    « DEFAULT_USER_PASSWORD=${DEFAULT_USER_PASSWORD:-default_password} » et le
+    commente lui-même « Do NOT reuse this value on a server reachable from a
+    network ». Une instance trouvée par cette sonde est celle où ces deux
+    réglages se vérifient ; le template ne tente ni l'un ni l'autre.
+  remediation: |
+    Aucun réglage du produit ne ferme /health : la route n'est pas sous la
+    dépendance d'authentification, et elle est faite pour répondre à un
+    orchestrateur — le HEALTHCHECK de l'image et celui du compose l'appellent
+    sur localhost. La fermeture est donc réseau. Ne pas publier le port sur
+    une interface publique : « 127.0.0.1:8000:8000 » dans le compose plutôt
+    que « 8000:8000 », BIND_ADDRESS=127.0.0.1 pour l'image,
+    HTTP_API_HOST=127.0.0.1 pour un lancement direct du module. Quand un proxy
+    publie l'API, lui faire refuser /health et /health/detailed depuis
+    l'extérieur — la seconde surtout, qui déclenche un appel au LLM à chaque
+    requête.
+    Vérifier ensuite ce que la sonde ne lit pas. Laisser
+    ENABLE_BACKEND_ACCESS_CONTROL à son défaut : le poser à false sert les
+    routes de données à l'anonyme, au nom de l'utilisateur par défaut. Ne pas
+    garder « default_password » : poser un DEFAULT_USER_PASSWORD propre à
+    l'instance, ou le laisser vide — le compose écrit qu'alors « no
+    default-user login exists ». Remplacer le « * » que le compose donne par
+    défaut à
+    CORS_ALLOWED_ORIGINS, et qu'il signale lui-même (« CAUTION: Default '*'
+    allows all origins. »), par les origines réelles de l'interface.
+    Après une exposition, tenir la version pour connue et mettre à jour, puis
+    contrôler depuis l'extérieur du périmètre que /health ne répond plus.
+  reference:
+    - https://github.com/topoteretes/cognee
+    - https://github.com/topoteretes/cognee/blob/v1.6.12/cognee/api/v1/health/routers/get_health_router.py
+    - https://github.com/topoteretes/cognee/blob/v1.6.12/cognee/api/v1/health/health.py
+    - https://github.com/topoteretes/cognee/blob/v1.6.12/cognee/infrastructure/session/capture.py
+    - https://github.com/topoteretes/cognee/blob/v1.6.12/cognee/version.py
+    - https://github.com/topoteretes/cognee/blob/v1.6.12/cognee/api/client.py
+    - https://github.com/topoteretes/cognee/blob/v1.6.12/cognee/modules/users/methods/get_authenticated_user.py
+    - https://github.com/topoteretes/cognee/blob/v1.6.12/docker-compose.yml
+    - https://github.com/topoteretes/cognee/blob/v1.6.12/entrypoint.sh
+  metadata:
+    max-request: 1
+    vendor: topoteretes
+    product: cognee
+  tags: ai,llm,agent,memory,cognee,exposure,unauth,misconfig
+
+http:
+  # Une seule lecture, sur la route que l'image appelle elle-même toutes les
+  # trente secondes. GET /health fait tourner les quatre contrôles critiques
+  # du HealthChecker — un « SELECT 1 » sur la base relationnelle, un accès à
+  # l'index vectoriel, un accès au graphe, et un fichier health_check_test_
+  # écrit puis retiré du répertoire de données : rien n'y reste, et rien n'est
+  # demandé à un fournisseur extérieur.
+  #
+  # GET /health/detailed n'est pas interrogé, bien qu'il réponde lui aussi à
+  # l'anonyme et qu'il en dise plus. En mode détaillé le contrôleur ajoute
+  # test_llm_connection() et test_embedding_connection() : une complétion et
+  # un plongement réels, facturés à l'exploitant — relevé sur l'instance, au
+  # fournisseur injoignable, l'appel a tenu quarante secondes, le temps que
+  # ces deux essais expirent. Une sonde en lecture seule ne fait pas dépenser
+  # celui qu'elle découvre.
+  #
+  # GET / n'est pas interrogé non plus : il rend {"message":"Hello, World, I
+  # am alive!"}, que rien ne rattache à cognee. Et aucune route /api/v1/ : dans
+  # la posture par défaut elles rendent un 401, et là où l'exploitant les a
+  # ouvertes elles liraient la mémoire des agents.
+  - method: GET
+    path:
+      - "{{BaseURL}}/health"
+
+    matchers-condition: and
+    matchers:
+      # Une seule expression, ancrée sur l'ouverture du corps et tenue jusqu'au
+      # deuxième élément de la liste. Elle suit le dict que le handler passe à
+      # JSONResponse, clé après clé dans l'ordre où il l'écrit — status,
+      # health, version, capabilities — et s'arrête sur ce qui nomme le
+      # produit : les deux littéraux par lesquels la liste commence toujours,
+      # session_summary_v1 puis context_usage_v1.
+      #
+      # L'ancrage dit que l'instance a répondu d'elle-même : il écarte la
+      # supervision qui recopierait ce document sous une clé à elle, et la
+      # page qui le citerait. Les \s* absorbent la réindentation d'un proxy —
+      # Starlette, lui, écrit compact.
+      #
+      # status et health sont laissés à leurs énumérations entières, « not
+      # ready » et « unhealthy » compris : l'instance en panne rend le même
+      # document en 503, avec sa version et ses capacités, et elle est exposée
+      # au même titre. version est libre — « 1.6.12 », « 1.6.12-local »,
+      # « unknown ».
+      #
+      # La liste, elle, n'est pas fermée par l'expression : après le couple
+      # elle admet une virgule ou le crochet. Le handler y ajoute
+      # capture_idempotency_v1 quand le cache de session est sur un backend
+      # SQL — le défaut —, et une version future en ajoutera d'autres. Exiger
+      # le crochet raterait l'instance par défaut ; exiger le troisième
+      # élément raterait celle dont le cache est coupé.
+      #
+      # Ni "status":"ready" seul ni le trio status, health, version ne
+      # suffiraient : c'est le document que cognee rendait jusqu'à la v1.6.10,
+      # et c'est aussi celui de n'importe quelle sonde de santé. Le template se
+      # tait sur lui plutôt que de nommer un produit sur trois clés communes.
+      - type: regex
+        part: body
+        regex:
+          - '^\s*\{\s*"status"\s*:\s*"(ready|not ready)"\s*,\s*"health"\s*:\s*"(healthy|degraded|unhealthy)"\s*,\s*"version"\s*:\s*"[^"]*"\s*,\s*"capabilities"\s*:\s*\[\s*"session_summary_v1"\s*,\s*"context_usage_v1"\s*[,\]]'
+
+      # Pas de matcher de statut, et c'est délibéré : 200 et 503 portent le
+      # même document, seuls status et health y changent. Le 503 du chemin
+      # d'exception, lui, n'a ni version ni capacités — l'expression l'écarte
+      # déjà.
+
+    extractors:
+      # La version, telle que get_cognee_version() l'écrit : c'est elle qui se
+      # compare aux avis du dépôt, et son suffixe « -local » dit une instance
+      # lancée depuis un arbre de sources. Un seul extracteur, donc une seule
+      # ligne de résultat par instance : health vaut « healthy » sur à peu près
+      # toutes, et les capacités sont des littéraux que le matcher fixe déjà.
+      - type: json
+        part: body
+        name: version
+        json:
+          - '.version'
