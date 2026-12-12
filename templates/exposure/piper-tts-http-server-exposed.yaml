@@ -1,0 +1,137 @@
+id: piper-tts-http-server-exposed
+
+info:
+  name: Piper TTS - Unauthenticated HTTP Server Exposed
+  author: popy21
+  severity: medium
+  description: |
+    Piper (OHF-Voice/piper1-gpl) est un moteur de synthèse vocale neuronale
+    local ; son paquet piper-tts livre, avec l'extra [http], un serveur Flask
+    lancé par « python3 -m piper_tts.http_server -m <voix> » (le module
+    s'appelait piper.http_server jusqu'à la v1.8.0). Ce serveur n'a aucune
+    couche d'identité : src/piper_tts/http_server.py crée
+    app = Flask(__name__, static_folder="img", static_url_path="/img"), y
+    déclare GET /, GET /health, GET /info, GET /voices, GET /all-voices,
+    POST /download et POST /synthesize sans clé, sans jeton ni contrôle sur
+    aucune route, puis appelle app.run(host=args.host, port=args.port) avec
+    parser.add_argument("--host", default="0.0.0.0", help="HTTP server host")
+    et parser.add_argument("--port", type=int, default=5000, help="HTTP server
+    port") : il écoute sur toutes les interfaces sans qu'on le lui demande.
+    docs/API_HTTP.md (« This will start an HTTP server on port 5000 ») ne
+    mentionne aucune authentification.
+    GET /voices est la route où cela se constate sans rien déclencher. Le
+    handler y rend un objet indexé par nom de voix — sa docstring dit
+    "<voice name>": { <voice config> } — dont chaque valeur est le fichier
+    .onnx.json de la voix lu tel quel : phoneme_id_map, piper_version, audio
+    (sample_rate, quality), espeak (voice), inference, num_symbols,
+    num_speakers, speaker_id_map, language, dataset. La liste n'est jamais
+    vide : config_paths s'ouvre sur Path(f"{model_path}.json"), la
+    configuration de la voix chargée, avant d'ajouter les voix des --data-dir —
+    relevé en lançant le serveur sur un modèle placé hors de tout --data-dir.
+    Flask sérialise ce document clés triées (DefaultJSONProvider,
+    sort_keys = True) : chaque configuration s'ouvre donc sur audio, clé que
+    PiperConfig.from_dict exige et qu'aucune clé connue ne précède. La route
+    existe telle quelle depuis la v1.3.0, première version du serveur dans
+    piper1-gpl, qui rend le même corps à l'octet près ; GET /info n'y existe
+    pas encore (404) et GET / n'y accepte que POST (405).
+    Les 191 configurations du dépôt rhasspy/piper-voices portent toutes
+    phoneme_id_map et piper_version (0.2.0, 1.0.0, 1.1.0, 1.3.0 ou 1.5.0),
+    et l'entraînement de piper1-gpl écrit piper_version="1.5.0" dans les
+    voix qu'il produit ; phoneme_type, lui, manque dans 44 d'entre elles et
+    n'est pas exigé.
+  impact: |
+    Qui atteint le port dispose du moteur. POST /synthesize fait synthétiser
+    n'importe quel texte sur le processeur — ou le GPU avec --cuda — de
+    l'exploitant et rend le WAV, sans limite de longueur ni de débit ; la
+    requête peut nommer une autre voix des --data-dir, que le handler charge
+    alors en mémoire et garde chargée. POST /download appelle
+    download_voice(model_id, download_dir, force_redownload=force_redownload)
+    : il fait télécharger depuis rhasspy/piper-voices le modèle .onnx et sa
+    configuration — de 20 à 137 Mo par voix, 12,6 Go pour les 191 voix du
+    catalogue — dans le premier --data-dir, le répertoire courant par défaut,
+    et force_redownload fait retélécharger à chaque appel ce qui est déjà là.
+    GET /all-voices fait sortir la machine vers Hugging Face à chaque
+    requête. GET /info rend, outre la voix et ses réglages, le dernier texte
+    synthétisé (clé last) avec ses phonèmes : ce qu'un utilisateur légitime
+    a fait lire se relit sans identifiant. La sévérité reste medium : rien de
+    ce que le serveur expose ne donne d'exécution de code ni d'accès à des
+    données autres que celles-là, mais le calcul, le disque et le dernier
+    énoncé de l'exploitant sont ouverts à tous.
+  remediation: |
+    Lancer le serveur avec --host 127.0.0.1 dès qu'il n'a pas à être joint
+    d'une autre machine. Dans un conteneur, où l'écoute sur toutes les
+    interfaces est la condition pour que le port soit servi, lier la
+    publication à la boucle locale — « -p 127.0.0.1:5000:5000 » — et placer
+    devant un proxy qui authentifie toutes les routes, POST /synthesize et
+    POST /download comprises : fermer la page d'accueil seule laisserait
+    l'API ouverte. Le serveur n'a aucune option d'authentification à activer :
+    le contrôle d'accès ne peut venir que de ce qui l'entoure.
+    Donner au processus un répertoire de données dédié (--data-dir,
+    --download-dir) sur un volume borné, pour que les téléchargements imposés
+    ne remplissent pas le disque du système. Après une exposition, vérifier
+    les voix apparues dans ce répertoire et tenir pour lu le dernier texte
+    synthétisé.
+  reference:
+    - https://github.com/OHF-Voice/piper1-gpl/blob/main/src/piper_tts/http_server.py
+    - https://github.com/OHF-Voice/piper1-gpl/blob/main/docs/API_HTTP.md
+    - https://github.com/OHF-Voice/piper1-gpl/blob/main/src/piper_tts/config.py
+    - https://github.com/OHF-Voice/piper1-gpl/blob/v1.3.0/src/piper/http_server.py
+    - https://huggingface.co/rhasspy/piper-voices/blob/main/en/en_US/lessac/medium/en_US-lessac-medium.onnx.json
+  metadata:
+    max-request: 1
+    vendor: ohf-voice
+    product: piper
+  tags: ai,ml,tts,piper,exposure,unauth,misconfig
+
+http:
+  # Une seule lecture, et c'est la route du serveur qui ne lui fait rien
+  # faire : le handler lit des fichiers .onnx.json déjà sur le disque.
+  #
+  # Rien d'autre n'est demandé, et le même serveur explique pourquoi.
+  #
+  # - POST /synthesize ferait calculer l'exploitant, POST /download écrirait
+  #   sur son disque, GET /all-voices le ferait sortir vers Hugging Face :
+  #   c'est l'abus que le constat signale, pas ce qui l'établit.
+  # - GET /health rend {"status":"healthy"}, la sonde de n'importe quel
+  #   service : elle ne nomme rien.
+  # - GET /info et la page d'accueil GET / n'existent qu'à partir de la
+  #   v1.8.0 ; /voices les précède depuis la v1.3.0, et /info rendrait en
+  #   plus le dernier texte synthétisé, que le scanner n'a pas à relire.
+  - method: GET
+    path:
+      - "{{BaseURL}}/voices"
+
+    matchers-condition: and
+    matchers:
+      # Trois expressions, et le corps doit porter les trois. Des expressions
+      # plutôt que des mots parce que Flask écrit compact et qu'un
+      # intermédiaire qui réindente ce qu'il relaie en ferait une autre forme :
+      # les \s* lisent les deux.
+      - type: regex
+        part: body
+        regex:
+          # L'ancrage, qui tient au tri des clés par Flask : le document
+          # s'ouvre sur le nom d'une voix — échappements admis, Flask écrit en
+          # ASCII et code tout autre caractère — dont la configuration s'ouvre
+          # sur audio. Il écarte la page HTML d'un proxy, une supervision qui
+          # recopierait le document sous une clé à elle et le document cité
+          # dans une chaîne.
+          - '^\s*\{\s*"(?:[^"\\]|\\.)+"\s*:\s*\{\s*"audio"\s*:\s*\{'
+          # Le couple qui nomme le produit : la table des phonèmes de la voix
+          # et la version de Piper qui l'a entraînée. Les deux sont présentes
+          # dans les 191 voix du dépôt officiel.
+          - '"phoneme_id_map"\s*:\s*\{'
+          - '"piper_version"\s*:\s*"'
+        condition: and
+
+      # Pas de matcher de statut : le handler n'a pas de branche d'échec, et
+      # le statut ne sépare rien que le corps ne sépare déjà.
+
+    extractors:
+      # Les voix installées, une valeur par voix : c'est ce que l'exposition
+      # met à disposition de qui synthétise, et la langue de l'instance.
+      - type: json
+        part: body
+        name: voice
+        json:
+          - "keys[]"

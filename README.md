@@ -29,7 +29,7 @@ est ouvert.
 amont.
 
 <!-- couverture -->
-181 templates, 178 produits.
+182 templates, 179 produits.
 
 | Produit | Template | Sévérité |
 | --- | --- | --- |
@@ -167,6 +167,7 @@ amont.
 | paddlex | [`paddlex-serving-health-exposed`](templates/exposure/paddlex-serving-health-exposed.yaml) | medium |
 | parlant | [`parlant-server-exposed`](templates/exposure/parlant-server-exposed.yaml) | high |
 | phoenix | [`arize-phoenix-exposed`](templates/exposure/arize-phoenix-exposed.yaml) | high |
+| piper | [`piper-tts-http-server-exposed`](templates/exposure/piper-tts-http-server-exposed.yaml) | medium |
 | portkey-gateway | [`portkey-gateway-exposed`](templates/exposure/portkey-gateway-exposed.yaml) | medium |
 | prefect | [`prefect-server-admin-exposed`](templates/exposure/prefect-server-admin-exposed.yaml) | high |
 | presidio | [`presidio-analyzer-exposed`](templates/exposure/presidio-analyzer-exposed.yaml) | medium |

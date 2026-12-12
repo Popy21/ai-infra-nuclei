@@ -66299,3 +66299,576 @@ def test_cognee_matcher_compiles_and_fires_against_a_live_server():
                        for _, path, _, _ in seen), (
             "une sonde du pack demande /health/detailed, et fait payer à "
             "l'exploitant un appel à son LLM")
+
+
+# --------------------------------------------------------------------------
+# Piper (OHF-Voice/piper1-gpl) : le serveur HTTP de piper-tts écoute sur
+# 0.0.0.0:5000 par défaut et ne porte aucune authentification, sur aucune
+# route. GET /voices rend, pour chaque voix installée, son fichier .onnx.json
+# tel quel — la table des phonèmes et la version de Piper comprises : c'est
+# ce couple qui nomme le produit.
+#
+# Ce que cette section amarre, et qui ne se devine pas :
+#
+#   - les corps sont ceux d'instances réelles lancées le 2026-12-12 :
+#     piper-tts 1.9.1 installé depuis PyPI avec l'extra [http] (Flask 3.1.3),
+#     « python -m piper_tts.http_server -m en_US-lessac-medium », voix
+#     téléchargées de rhasspy/piper-voices ; le serveur lancé sans --host
+#     annonce « Running on all addresses (0.0.0.0) » ;
+#   - Flask sérialise compact, clés triées, en ASCII, et termine par un saut
+#     de ligne : chaque configuration s'ouvre donc sur « audio », quel que
+#     soit l'ordre du fichier sur le disque ;
+#   - la liste n'est jamais vide : la voix chargée y figure même quand son
+#     modèle est hors de tout --data-dir — relevé avec « -m <chemin absolu>
+#     --data-dir <répertoire vide> » ;
+#   - piper-tts 1.3.0 (module piper.http_server), première version du
+#     serveur, rend le même /voices à l'octet près, mais GET /info y rend un
+#     404 et GET / un 405 : seule /voices couvre toutes les versions ;
+#   - les 191 configurations de rhasspy/piper-voices portent toutes
+#     phoneme_id_map et piper_version, et 44 n'ont pas phoneme_type — dont la
+#     voix de Thorsten relevée ici, entraînée sous piper 0.2.0 ;
+#   - GET /info rend le dernier texte synthétisé sous « last » : relevé après
+#     un POST /synthesize sur la réplique, que le template ne refait pas.
+
+PIPER_TEMPLATE = os.path.join(TEMPLATES_DIR, "exposure",
+                              "piper-tts-http-server-exposed.yaml")
+
+PIPER_ROUTE = "/voices"
+PIPER_ACTION_ROUTES = ("/synthesize", "/download", "/all-voices")
+PIPER_LESSAC = "en_US-lessac-medium"
+PIPER_THORSTEN = "de_DE-thorsten-low"
+
+# La configuration de chaque voix telle que GET /voices la rend : le fichier
+# .onnx.json de rhasspy/piper-voices, resérialisé par Flask.
+PIPER_LESSAC_CONFIG = (
+    '{"audio":{"quality":"medium","sample_rate":22050},"dataset":"les'
+    'sac","espeak":{"voice":"en-us"},"inference":{"length_scale":1,"n'
+    'oise_scale":0.667,"noise_w":0.8},"language":{"code":"en_US","cou'
+    'ntry_english":"United States","family":"en","name_english":"Engl'
+    'ish","name_native":"English","region":"US"},"num_speakers":1,"nu'
+    'm_symbols":256,"phoneme_id_map":{" ":[3],"!":[4],"\\"":[150],"#":'
+    '[149],"$":[2],"\'":[5],"(":[6],")":[7],",":[8],"-":[9],".":[10],"'
+    '0":[130],"1":[131],"2":[132],"3":[133],"4":[134],"5":[135],"6":['
+    '136],"7":[137],"8":[138],"9":[139],":":[11],";":[12],"?":[13],"^'
+    '":[1],"_":[0],"a":[14],"b":[15],"c":[16],"d":[17],"e":[18],"f":['
+    '19],"h":[20],"i":[21],"j":[22],"k":[23],"l":[24],"m":[25],"n":[2'
+    '6],"o":[27],"p":[28],"q":[29],"r":[30],"s":[31],"t":[32],"u":[33'
+    '],"v":[34],"w":[35],"x":[36],"y":[37],"z":[38],"\\u00e6":[39],"\\u'
+    '00e7":[40],"\\u00f0":[41],"\\u00f8":[42],"\\u0127":[43],"\\u014b":[4'
+    '4],"\\u0153":[45],"\\u01c0":[46],"\\u01c1":[47],"\\u01c2":[48],"\\u01'
+    'c3":[49],"\\u0250":[50],"\\u0251":[51],"\\u0252":[52],"\\u0253":[53]'
+    ',"\\u0254":[54],"\\u0255":[55],"\\u0256":[56],"\\u0257":[57],"\\u0258'
+    '":[58],"\\u0259":[59],"\\u025a":[60],"\\u025b":[61],"\\u025c":[62],"'
+    '\\u025e":[63],"\\u025f":[64],"\\u0260":[65],"\\u0261":[66],"\\u0262":'
+    '[67],"\\u0263":[68],"\\u0264":[69],"\\u0265":[70],"\\u0266":[71],"\\u'
+    '0267":[72],"\\u0268":[73],"\\u026a":[74],"\\u026b":[75],"\\u026c":[7'
+    '6],"\\u026d":[77],"\\u026e":[78],"\\u026f":[79],"\\u0270":[80],"\\u02'
+    '71":[81],"\\u0272":[82],"\\u0273":[83],"\\u0274":[84],"\\u0275":[85]'
+    ',"\\u0276":[86],"\\u0278":[87],"\\u0279":[88],"\\u027a":[89],"\\u027b'
+    '":[90],"\\u027d":[91],"\\u027e":[92],"\\u0280":[93],"\\u0281":[94],"'
+    '\\u0282":[95],"\\u0283":[96],"\\u0284":[97],"\\u0288":[98],"\\u0289":'
+    '[99],"\\u028a":[100],"\\u028b":[101],"\\u028c":[102],"\\u028d":[103]'
+    ',"\\u028e":[104],"\\u028f":[105],"\\u0290":[106],"\\u0291":[107],"\\u'
+    '0292":[108],"\\u0294":[109],"\\u0295":[110],"\\u0298":[111],"\\u0299'
+    '":[112],"\\u029b":[113],"\\u029c":[114],"\\u029d":[115],"\\u029f":[1'
+    '16],"\\u02a1":[117],"\\u02a2":[118],"\\u02b0":[145],"\\u02b2":[119],'
+    '"\\u02c8":[120],"\\u02cc":[121],"\\u02d0":[122],"\\u02d1":[123],"\\u0'
+    '2de":[124],"\\u02e4":[146],"\\u0303":[141],"\\u0327":[140],"\\u0329"'
+    ':[144],"\\u032a":[142],"\\u032f":[143],"\\u033a":[152],"\\u033b":[15'
+    '3],"\\u03b2":[125],"\\u03b5":[147],"\\u03b8":[126],"\\u03c7":[127],"'
+    '\\u1d7b":[128],"\\u2191":[151],"\\u2193":[148],"\\u2c71":[129]},"pho'
+    'neme_map":{},"phoneme_type":"espeak","piper_version":"1.0.0","sp'
+    'eaker_id_map":{}}')
+PIPER_THORSTEN_CONFIG = (
+    '{"audio":{"quality":"low","sample_rate":16000},"dataset":"thorst'
+    'en","espeak":{"voice":"de"},"inference":{"length_scale":1,"noise'
+    '_scale":0.667,"noise_w":0.8},"language":{"code":"de_DE","country'
+    '_english":"Germany","family":"de","name_english":"German","name_'
+    'native":"Deutsch","region":"DE"},"num_speakers":1,"num_symbols":'
+    '130,"phoneme_id_map":{" ":[3],"!":[4],"$":[2],"\'":[5],"(":[6],")'
+    '":[7],",":[8],"-":[9],".":[10],":":[11],";":[12],"?":[13],"^":[1'
+    '],"_":[0],"a":[14],"b":[15],"c":[16],"d":[17],"e":[18],"f":[19],'
+    '"h":[20],"i":[21],"j":[22],"k":[23],"l":[24],"m":[25],"n":[26],"'
+    'o":[27],"p":[28],"q":[29],"r":[30],"s":[31],"t":[32],"u":[33],"v'
+    '":[34],"w":[35],"x":[36],"y":[37],"z":[38],"\\u00e6":[39],"\\u00e7'
+    '":[40],"\\u00f0":[41],"\\u00f8":[42],"\\u0127":[43],"\\u014b":[44],"'
+    '\\u0153":[45],"\\u01c0":[46],"\\u01c1":[47],"\\u01c2":[48],"\\u01c3":'
+    '[49],"\\u0250":[50],"\\u0251":[51],"\\u0252":[52],"\\u0253":[53],"\\u'
+    '0254":[54],"\\u0255":[55],"\\u0256":[56],"\\u0257":[57],"\\u0258":[5'
+    '8],"\\u0259":[59],"\\u025a":[60],"\\u025b":[61],"\\u025c":[62],"\\u02'
+    '5e":[63],"\\u025f":[64],"\\u0260":[65],"\\u0261":[66],"\\u0262":[67]'
+    ',"\\u0263":[68],"\\u0264":[69],"\\u0265":[70],"\\u0266":[71],"\\u0267'
+    '":[72],"\\u0268":[73],"\\u026a":[74],"\\u026b":[75],"\\u026c":[76],"'
+    '\\u026d":[77],"\\u026e":[78],"\\u026f":[79],"\\u0270":[80],"\\u0271":'
+    '[81],"\\u0272":[82],"\\u0273":[83],"\\u0274":[84],"\\u0275":[85],"\\u'
+    '0276":[86],"\\u0278":[87],"\\u0279":[88],"\\u027a":[89],"\\u027b":[9'
+    '0],"\\u027d":[91],"\\u027e":[92],"\\u0280":[93],"\\u0281":[94],"\\u02'
+    '82":[95],"\\u0283":[96],"\\u0284":[97],"\\u0288":[98],"\\u0289":[99]'
+    ',"\\u028a":[100],"\\u028b":[101],"\\u028c":[102],"\\u028d":[103],"\\u'
+    '028e":[104],"\\u028f":[105],"\\u0290":[106],"\\u0291":[107],"\\u0292'
+    '":[108],"\\u0294":[109],"\\u0295":[110],"\\u0298":[111],"\\u0299":[1'
+    '12],"\\u029b":[113],"\\u029c":[114],"\\u029d":[115],"\\u029f":[116],'
+    '"\\u02a1":[117],"\\u02a2":[118],"\\u02b2":[119],"\\u02c8":[120],"\\u0'
+    '2cc":[121],"\\u02d0":[122],"\\u02d1":[123],"\\u02de":[124],"\\u03b2"'
+    ':[125],"\\u03b8":[126],"\\u03c7":[127],"\\u1d7b":[128],"\\u2c71":[12'
+    '9]},"phoneme_map":{},"piper_version":"0.2.0","speaker_id_map":{}'
+    '}')
+
+
+def piper_voices(*voices):
+    """
+    Le document de GET /voices, écrit comme le DefaultJSONProvider de Flask
+    l'écrit : clés triées, séparateurs compacts, ASCII, saut de ligne final.
+    """
+    return json.dumps({name: json.loads(config) for name, config in voices},
+                      sort_keys=True, separators=(",", ":")) + "\n"
+
+
+def piper_config_without(key):
+    config = json.loads(PIPER_LESSAC_CONFIG)
+    del config[key]
+    return json.dumps(config, sort_keys=True, separators=(",", ":"))
+
+
+# Verbatim, piper-tts 1.9.1, voix en_US-lessac-medium dans le répertoire
+# courant : GET /voices, 200. Le même corps, à l'octet près, sous piper-tts
+# 1.3.0.
+PIPER_VOICES_BODY = piper_voices((PIPER_LESSAC, PIPER_LESSAC_CONFIG))
+# Verbatim, modèle de_DE-thorsten-low passé par chemin absolu et --data-dir
+# vide : GET /voices, 200 — la voix chargée, seule.
+PIPER_OUTSIDE_BODY = piper_voices((PIPER_THORSTEN, PIPER_THORSTEN_CONFIG))
+# Verbatim, les deux voix dans le répertoire courant, lessac chargée : GET
+# /voices, 200.
+PIPER_TWO_VOICES_BODY = piper_voices((PIPER_LESSAC, PIPER_LESSAC_CONFIG),
+                                     (PIPER_THORSTEN, PIPER_THORSTEN_CONFIG))
+
+# Verbatim, première instance : GET /health, puis GET /info avant et après un
+# POST /synthesize du texte « Hi. ».
+PIPER_HEALTH_BODY = '{"status":"healthy"}\n'
+PIPER_INFO_VOICE = (
+    '"voice":{"defaults":{"length_scale":1,"noise_scale":0.667,'
+    '"noise_w_scale":0.8,"sentence_silence":0.0,"speaker_id":0},'
+    '"language":"en-us","name":"en_US-lessac-medium","num_speakers":1,'
+    '"speakers":[{"id":0,"name":"Speaker 0"}]}')
+PIPER_INFO_BODY = '{"last":null,' + PIPER_INFO_VOICE + '}\n'
+PIPER_INFO_AFTER_SYNTHESIS_BODY = (
+    '{"last":{"alignments":[],"phonemes":["h","\\u02c8","a","\\u026a","."],'
+    '"synthesize_seconds":0.27899991598678753,"text":"Hi."},'
+    + PIPER_INFO_VOICE + '}\n')
+# Verbatim, première instance : GET /nope et GET /voices/ (404), POST /voices
+# et GET /synthesize (405) — les pages de Werkzeug.
+PIPER_NOT_FOUND_BODY = (
+    '<!doctype html>\n<html lang=en>\n<title>404 Not Found</title>\n'
+    '<h1>Not Found</h1>\n<p>The requested URL was not found on the server. '
+    'If you entered the URL manually please check your spelling and try '
+    'again.</p>\n')
+PIPER_METHOD_NOT_ALLOWED_BODY = (
+    '<!doctype html>\n<html lang=en>\n<title>405 Method Not Allowed</title>\n'
+    '<h1>Method Not Allowed</h1>\n<p>The method is not allowed for the '
+    'requested URL.</p>\n')
+# La page d'accueil réduite à son en-tête : la vraie fait 23 671 octets. Le
+# pack entier a été lancé contre la réplique elle-même, page comprise.
+PIPER_INDEX_HEAD_BODY = (
+    '<!DOCTYPE html>\n<html lang="en">\n<head>\n    <meta charset="UTF-8">\n'
+    '    <title>Piper Web Server</title>\n</head>\n<body></body>\n</html>\n')
+
+# Un intermédiaire qui réindente, et le corps privé de son saut de ligne.
+PIPER_REINDENTED_BODY = (
+    json.dumps(json.loads(PIPER_TWO_VOICES_BODY), indent=2) + "\n")
+PIPER_UNTERMINATED_BODY = PIPER_VOICES_BODY.rstrip("\n")
+# Une voix au nom hors ASCII, que Flask écrit en \uXXXX.
+PIPER_ESCAPED_NAME = "fr_FR-éloïse-medium"
+PIPER_ESCAPED_NAME_BODY = piper_voices((PIPER_ESCAPED_NAME,
+                                        PIPER_LESSAC_CONFIG))
+
+# Une supervision qui recopie le document sous une clé à elle, puis le
+# document entier sous une clé qui n'est pas un nom de voix.
+PIPER_COMPOSITE_BODY = ('{"checked_at":0,"piper":'
+                        + PIPER_VOICES_BODY.strip() + "}")
+PIPER_WRAPPED_BODY = '{"piper":' + PIPER_VOICES_BODY.strip() + "}"
+# Le document cité dans une chaîne, puis dans une page.
+PIPER_QUOTED_IN_JSON_BODY = json.dumps({"body": PIPER_VOICES_BODY},
+                                       separators=(",", ":"))
+PIPER_QUOTED_IN_HTML_BODY = (
+    "<html><body><pre>" + PIPER_VOICES_BODY + "</pre></body></html>")
+# Une configuration seule, comme la sert un miroir de fichiers.
+PIPER_BARE_CONFIG_BODY = PIPER_LESSAC_CONFIG
+# Des configurations Piper rangées dans une liste par un autre service.
+PIPER_LISTED_CONFIGS_BODY = json.dumps(
+    {"voices": [{"name": PIPER_LESSAC,
+                 "config": json.loads(PIPER_LESSAC_CONFIG)}]},
+    separators=(",", ":"))
+# La liste de voix d'un serveur de synthèse compatible OpenAI.
+OTHER_TTS_VOICES_BODY = (
+    '{"voices":[{"id":"af_heart","name":"af_heart"},'
+    '{"id":"am_adam","name":"am_adam"}]}')
+# Une voix privée de l'une des deux clés du couple.
+PIPER_NO_VERSION_BODY = piper_voices(
+    (PIPER_LESSAC, piper_config_without("piper_version")))
+PIPER_NO_PHONEME_MAP_BODY = piper_voices(
+    (PIPER_LESSAC, piper_config_without("phoneme_id_map")))
+# Le refus d'un proxy placé devant l'instance.
+PIPER_PROXY_DENIED_BODY = (
+    '<html><head><title>401 Authorization Required</title></head>'
+    '<body><center><h1>401 Authorization Required</h1></center></body></html>')
+
+
+def piper_block():
+    doc = load(PIPER_TEMPLATE)
+    blocks = [b for b in (doc.get("http") or [])
+              if "{{BaseURL}}%s" % PIPER_ROUTE in (b.get("path") or [])]
+    assert blocks, "le template ne lit pas GET /voices"
+    return blocks[0]
+
+
+def piper_fires(body, status=200):
+    """
+    Sémantique nuclei d'un bloc à une seule requête : chaque matcher est évalué
+    contre la part qu'il déclare, et matchers-condition les joint.
+    """
+    block = piper_block()
+
+    verdicts = []
+    for matcher in block.get("matchers") or []:
+        if matcher.get("type") == "status":
+            verdicts.append(status in (matcher.get("status") or []))
+        else:
+            assert matcher.get("part") == "body", matcher
+            verdicts.append(body_matcher_hits(matcher, body))
+    assert verdicts, "bloc sans matcher"
+
+    if block.get("matchers-condition") == "or":
+        return any(verdicts)
+    return all(verdicts)
+
+
+def test_piper_fixtures_hold_the_bodies_read_on_the_instance():
+    for body, size, digest in (
+            (PIPER_VOICES_BODY, 2410,
+             "0a07417cffe708a529f3a16be39bdb734196413b360772f8e16299f2cc05c47c"),
+            (PIPER_OUTSIDE_BODY, 2073,
+             "3e217b56964222aebca592d8eef1b5ee4a156a95f9458ac09c070438317e3654"),
+            (PIPER_TWO_VOICES_BODY, 4481,
+             "061d77d1b1eaf12595b7579746f1c9af09a14def5fd4afb7343368cf2298e047"),
+            (PIPER_HEALTH_BODY, 21,
+             "d510bc0eb02c0cb4b4265fa32cd6e38cb3c0510476522e9f3591275fd44f5eab"),
+            (PIPER_INFO_BODY, 238,
+             "56fdce4f04857c02c4ba296a580d539d3e9691b7d023aa927eff20bfd5597194"),
+            (PIPER_INFO_AFTER_SYNTHESIS_BODY, 348,
+             "7a8db0c8df36ed1a5ceef374803781a233977810ba4438a51fd29ea1dba53a08"),
+            (PIPER_NOT_FOUND_BODY, 207,
+             "e9639e3c4681ce85f852fbac48e2eeee5ba51296dbfec57c200d59b76237ab80"),
+            (PIPER_METHOD_NOT_ALLOWED_BODY, 153,
+             "bfb286554b24db87b6cbcb6e68be23f89dee1be4d7db544d1e7c97c45664e0df")):
+        assert len(body.encode()) == size, "la taille relevée sur l'instance"
+        assert hashlib.sha256(body.encode()).hexdigest() == digest, (
+            "le corps n'est plus, octet pour octet, celui que l'instance a "
+            "rendu")
+
+    lessac = json.loads(PIPER_VOICES_BODY)[PIPER_LESSAC]
+    assert list(lessac) == [
+        "audio", "dataset", "espeak", "inference", "language", "num_speakers",
+        "num_symbols", "phoneme_id_map", "phoneme_map", "phoneme_type",
+        "piper_version", "speaker_id_map"], (
+        "les clés du .onnx.json, dans l'ordre où Flask les trie")
+    assert (lessac["phoneme_type"], lessac["piper_version"]) == (
+        "espeak", "1.0.0")
+    thorsten = json.loads(PIPER_OUTSIDE_BODY)[PIPER_THORSTEN]
+    assert "phoneme_type" not in thorsten and (
+        thorsten["piper_version"] == "0.2.0"), (
+        "la voix de Thorsten est l'une des 44 sans phoneme_type")
+    assert list(json.loads(PIPER_TWO_VOICES_BODY)) == [
+        PIPER_THORSTEN, PIPER_LESSAC], "les voix triées par nom"
+    assert PIPER_VOICES_BODY.isascii() and "\\u00e6" in PIPER_VOICES_BODY, (
+        "Flask écrit les phonèmes de l'API en \\uXXXX")
+
+    info = json.loads(PIPER_INFO_BODY)
+    assert list(info) == ["last", "voice"] and info["last"] is None
+    assert info["voice"]["name"] == PIPER_LESSAC
+    after = json.loads(PIPER_INFO_AFTER_SYNTHESIS_BODY)
+    assert list(after["last"]) == [
+        "alignments", "phonemes", "synthesize_seconds", "text"]
+    assert after["last"]["text"] == "Hi.", (
+        "/info rend le dernier texte synthétisé")
+    assert json.loads(PIPER_HEALTH_BODY) == {"status": "healthy"}
+
+    assert json.loads(PIPER_REINDENTED_BODY) == json.loads(
+        PIPER_TWO_VOICES_BODY)
+    assert "\\u00e9" in PIPER_ESCAPED_NAME_BODY
+    for body in (PIPER_NO_VERSION_BODY, PIPER_NO_PHONEME_MAP_BODY):
+        assert list(json.loads(body)) == [PIPER_LESSAC]
+
+
+def test_piper_probe_reads_voices_and_nothing_that_acts():
+    doc = load(PIPER_TEMPLATE)
+    assert request_routes(doc) == {("GET", PIPER_ROUTE)}, (
+        "le template ne lit que GET /voices : /synthesize ferait calculer "
+        "l'exploitant, /download écrirait sur son disque, /all-voices le "
+        "ferait sortir vers Hugging Face, /health ne nomme rien, et /info "
+        "comme la racine n'existent pas avant la v1.8.0")
+    assert len(doc["http"]) == 1
+    block = piper_block()
+    assert str(block.get("method", "GET")).upper() == "GET"
+    assert block.get("path") == ["{{BaseURL}}%s" % PIPER_ROUTE], (
+        "sans barre finale : /voices/ rend un 404")
+    assert not block.get("body") and not block.get("raw")
+    assert not block.get("headers"), (
+        "aucun en-tête : c'est l'accès anonyme direct qui est constaté")
+    assert not block.get("redirects") and not block.get("host-redirects")
+
+    info = doc["info"]
+    meta = info.get("metadata") or {}
+    assert meta.get("max-request") == 1
+    assert meta.get("vendor") == "ohf-voice"
+    assert meta.get("product") == "piper"
+    assert info["severity"] == "medium", (
+        "medium : calcul, disque et dernier énoncé ouverts, sans exécution de "
+        "code ni accès à d'autres données")
+    description = re.sub(r"\s+", " ", info["description"])
+    for marker in (
+            'app = Flask(__name__, static_folder="img", '
+            'static_url_path="/img")',
+            'parser.add_argument("--host", default="0.0.0.0", '
+            'help="HTTP server host")',
+            'parser.add_argument("--port", type=int, default=5000, '
+            'help="HTTP server port")',
+            "app.run(host=args.host, port=args.port)",
+            '"<voice name>": { <voice config> }',
+            'Path(f"{model_path}.json")', "sort_keys = True",
+            "docs/API_HTTP.md", "v1.3.0", "191"):
+        assert marker in description, f"la description perd {marker}"
+    impact = re.sub(r"\s+", " ", info["impact"])
+    for marker in ("POST /synthesize", "POST /download",
+                   "download_voice(model_id, download_dir, "
+                   "force_redownload=force_redownload)",
+                   "GET /all-voices", "GET /info", "last"):
+        assert marker in impact, f"l'impact perd {marker}"
+    remediation = re.sub(r"\s+", " ", info["remediation"])
+    for marker in ("--host 127.0.0.1", "127.0.0.1:5000:5000",
+                   "POST /download", "--data-dir"):
+        assert marker in remediation, f"la remédiation perd {marker}"
+
+
+def test_piper_matcher_rests_on_the_phoneme_map_and_version_not_on_status():
+    block = piper_block()
+    assert block.get("matchers-condition") == "and"
+    matchers = block.get("matchers") or []
+    assert [m.get("type") for m in matchers] == ["regex"], (
+        "un seul matcher, sur le corps : le handler n'a pas de branche "
+        "d'échec, le statut n'écarte rien que le corps n'écarte déjà")
+    assert matchers[0].get("condition") == "and"
+    expressions = matchers[0].get("regex") or []
+    assert len(expressions) == 3
+    assert expressions[0].startswith("^") and '"audio"' in expressions[0], (
+        "l'ancrage : un nom de voix dont la configuration s'ouvre sur audio")
+    assert any("phoneme_id_map" in e for e in expressions[1:])
+    assert any("piper_version" in e for e in expressions[1:])
+    assert not any("phoneme_type" in e for e in expressions), (
+        "phoneme_type manque dans 44 des 191 voix officielles")
+
+    for body, why in (
+            (PIPER_VOICES_BODY, "l'instance par défaut"),
+            (PIPER_OUTSIDE_BODY,
+             "la voix chargée hors des --data-dir, sans phoneme_type"),
+            (PIPER_TWO_VOICES_BODY, "deux voix installées"),
+            (PIPER_REINDENTED_BODY, "le document réindenté"),
+            (PIPER_UNTERMINATED_BODY, "le corps sans saut de ligne final"),
+            (PIPER_ESCAPED_NAME_BODY, "un nom de voix échappé en \\uXXXX")):
+        assert piper_fires(body), f"le template ne reconnaît pas {why}"
+    for status in (200, 203, 500):
+        assert piper_fires(PIPER_VOICES_BODY, status=status), (
+            "le template dépend du statut alors qu'aucun matcher n'est censé "
+            f"le lire — {status}")
+
+    for body, why in (
+            ("", "un corps vide"),
+            ("{}", "un objet vide"),
+            (PIPER_HEALTH_BODY, "la santé générique"),
+            (PIPER_INFO_BODY, "le document de /info"),
+            (PIPER_INFO_AFTER_SYNTHESIS_BODY, "/info après une synthèse"),
+            (PIPER_NOT_FOUND_BODY, "le 404 de Werkzeug"),
+            (PIPER_METHOD_NOT_ALLOWED_BODY, "le 405 de Werkzeug"),
+            (PIPER_INDEX_HEAD_BODY, "la page d'accueil"),
+            (PIPER_PROXY_DENIED_BODY, "le refus d'un proxy"),
+            (PIPER_COMPOSITE_BODY, "une supervision qui le recopie"),
+            (PIPER_WRAPPED_BODY, "le document sous une clé étrangère"),
+            (PIPER_QUOTED_IN_JSON_BODY, "le document cité en chaîne"),
+            (PIPER_QUOTED_IN_HTML_BODY, "une page HTML qui le cite"),
+            (PIPER_BARE_CONFIG_BODY, "une configuration servie seule"),
+            (PIPER_LISTED_CONFIGS_BODY,
+             "des configurations rangées dans une liste"),
+            (OTHER_TTS_VOICES_BODY, "la liste de voix d'un autre serveur"),
+            (PIPER_NO_PHONEME_MAP_BODY, "une voix sans phoneme_id_map")):
+        assert not piper_fires(body), f"le template conclut sur {why}"
+
+
+def test_piper_does_not_claim_a_voice_without_its_version():
+    """
+    Le silence assumé, et ce test est là pour que le jour où il bouge, il
+    bouge sciemment : une configuration écrite à la main sans piper_version
+    se charge — PiperConfig.from_dict le lit par config.get() — mais aucune
+    des 191 voix officielles ni aucune voix entraînée par piper1-gpl n'en
+    manque. Le template se tait sur elle plutôt que de nommer le produit sur
+    une table de phonèmes seule.
+    """
+    assert not piper_fires(PIPER_NO_VERSION_BODY), (
+        "le template conclut sur une voix sans piper_version")
+
+
+def test_piper_extracts_the_installed_voices():
+    extractors = piper_block().get("extractors") or []
+    assert [(e.get("type"), e.get("part"), e.get("name"), e.get("json"))
+            for e in extractors] == [("json", "body", "voice", ["keys[]"])], (
+        "un seul extracteur, les noms des voix : ce que l'exposition met à "
+        "disposition de qui synthétise, et la langue de l'instance ; les "
+        "versions de piper_version datent l'entraînement des voix, pas le "
+        "serveur")
+
+
+@pytest.mark.skipif(shutil.which("nuclei") is None, reason="nuclei absent")
+def test_piper_matcher_compiles_and_fires_against_a_live_server():
+    """
+    `piper_fires` rejoue le matcher en Python : seul un scan contre un vrai
+    serveur dit que le moteur de nuclei lit les expressions pareil, que
+    l'extracteur rend les noms des voix, qu'il n'émet qu'un GET sur /voices —
+    jamais /synthesize, /download ni /all-voices —, et qu'aucune autre sonde
+    du pack ne conclut sur une instance Piper.
+
+    Le serveur de test rend ce que l'instance a rendu. Le template et le pack
+    entier ont aussi été lancés le 2026-12-12, nuclei v3.6.2, contre la
+    réplique elle-même, piper-tts 1.9.1 : seul ce template conclut, une fois,
+    avec « en_US-lessac-medium », et le journal de la réplique ne porte aucun
+    appel à /synthesize, /download ni /all-voices venu du scan.
+    """
+    def scan(payload, status=200, templates=PIPER_TEMPLATE):
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                length = int(self.headers.get("content-length") or 0)
+                if length:
+                    self.rfile.read(length)
+                seen.append((self.command, self.path,
+                             self.headers.get("Cookie"),
+                             self.headers.get("Authorization")))
+                path = self.path.split("?", 1)[0]
+                reading = self.command in ("GET", "HEAD")
+                if self.command == "OPTIONS":
+                    self.reply(200, "", "text/html; charset=utf-8")
+                elif path in ("/synthesize", "/download"):
+                    if reading:
+                        self.reply(405, PIPER_METHOD_NOT_ALLOWED_BODY,
+                                   "text/html; charset=utf-8")
+                    else:
+                        # Jamais atteint par un scan : vérifié plus bas.
+                        self.reply(200, "", "audio/wav")
+                elif path not in (PIPER_ROUTE, "/info", "/health", "/",
+                                  "/all-voices"):
+                    self.reply(404, PIPER_NOT_FOUND_BODY,
+                               "text/html; charset=utf-8")
+                elif not reading:
+                    self.reply(405, PIPER_METHOD_NOT_ALLOWED_BODY,
+                               "text/html; charset=utf-8")
+                elif path == PIPER_ROUTE:
+                    self.reply(status, payload, "application/json")
+                elif path == "/info":
+                    self.reply(200, PIPER_INFO_BODY, "application/json")
+                elif path == "/health":
+                    self.reply(200, PIPER_HEALTH_BODY, "application/json")
+                elif path == "/all-voices":
+                    # Jamais atteint par un scan : vérifié plus bas.
+                    self.reply(200, "{}\n", "application/json")
+                else:
+                    self.reply(200, PIPER_INDEX_HEAD_BODY,
+                               "text/html; charset=utf-8")
+
+            do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = do_GET
+            do_OPTIONS = do_GET
+
+            def reply(self, code, body, content_type):
+                data = body.encode()
+                self.send_response_only(code)
+                self.send_header("Server", "Werkzeug/3.1.9 Python/3.12.8")
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+
+        class Server(http.server.ThreadingHTTPServer):
+            # Sous le pack entier, nuclei ouvre plus de connexions à la fois
+            # que la file d'attente par défaut (5) n'en garde.
+            request_queue_size = 128
+            daemon_threads = True
+
+        server = Server(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            r = subprocess.run(
+                ["nuclei", "-t", templates,
+                 "-u", "http://127.0.0.1:%d" % server.server_port,
+                 "-duc", "-auth=false", "-jsonl", "-silent", "-omit-raw"],
+                capture_output=True, text=True, timeout=180,
+                stdin=subprocess.DEVNULL,
+            )
+        finally:
+            server.shutdown()
+            server.server_close()
+        assert r.returncode == 0, r.stdout + r.stderr
+        lines = [json.loads(line) for line in r.stdout.splitlines()
+                 if line.strip()]
+        return seen, [(item.get("template-id"),
+                       sorted(item.get("extracted-results") or []))
+                      for item in lines]
+
+    seen, hits = scan(PIPER_VOICES_BODY)
+    assert seen == [("GET", PIPER_ROUTE, None, None)], (
+        f"un GET sur /voices, sans cookie ni autorisation — {seen}")
+    assert hits == [("piper-tts-http-server-exposed", [PIPER_LESSAC])], hits
+
+    for payload, status, voices in (
+            (PIPER_OUTSIDE_BODY, 200, [PIPER_THORSTEN]),
+            (PIPER_TWO_VOICES_BODY, 200, [PIPER_THORSTEN, PIPER_LESSAC]),
+            (PIPER_REINDENTED_BODY, 200, [PIPER_THORSTEN, PIPER_LESSAC]),
+            (PIPER_UNTERMINATED_BODY, 200, [PIPER_LESSAC]),
+            (PIPER_ESCAPED_NAME_BODY, 200, [PIPER_ESCAPED_NAME]),
+            (PIPER_VOICES_BODY, 500, [PIPER_LESSAC])):
+        seen, hits = scan(payload, status=status)
+        assert hits == [("piper-tts-http-server-exposed", voices)], (
+            payload[:80], hits)
+        assert not any(command != "GET" or path != PIPER_ROUTE
+                       for command, path, _, _ in seen), seen
+
+    for payload, status in (
+            ("{}\n", 200),
+            (PIPER_HEALTH_BODY, 200),
+            (PIPER_INFO_BODY, 200),
+            (PIPER_NOT_FOUND_BODY, 404),
+            (PIPER_PROXY_DENIED_BODY, 401),
+            (PIPER_COMPOSITE_BODY, 200),
+            (PIPER_WRAPPED_BODY, 200),
+            (PIPER_QUOTED_IN_JSON_BODY, 200),
+            (PIPER_BARE_CONFIG_BODY, 200),
+            (PIPER_LISTED_CONFIGS_BODY, 200),
+            (OTHER_TTS_VOICES_BODY, 200),
+            (PIPER_NO_VERSION_BODY, 200),
+            (PIPER_NO_PHONEME_MAP_BODY, 200)):
+        _, hits = scan(payload, status=status)
+        assert hits == [], (payload[:80], hits)
+
+    # Le pack entier contre le même serveur, une puis deux voix : seul ce
+    # template conclut, et personne ne fait synthétiser, télécharger ni
+    # sortir l'instance.
+    for payload in (PIPER_VOICES_BODY, PIPER_TWO_VOICES_BODY):
+        seen, hits = scan(payload, templates=TEMPLATES_DIR)
+        assert [template for template, _ in hits] == [
+            "piper-tts-http-server-exposed"], hits
+        assert not any(path.split("?", 1)[0] in PIPER_ACTION_ROUTES
+                       for _, path, _, _ in seen), (
+            "une sonde du pack appelle une route qui fait agir l'instance")
