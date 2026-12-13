@@ -1,0 +1,138 @@
+id: kernel-images-api-exposed
+
+info:
+  name: Kernel Images - Unauthenticated Computer Control API Exposed
+  author: popy21
+  severity: critical
+  description: |
+    Kernel Images (kernel/kernel-images, ex-onkernel/kernel-images) fournit
+    les images Chromium — chromium-headful et chromium-headless — des
+    navigateurs pour agents web de Kernel. Chaque image lance, à côté du
+    navigateur, un serveur Go, kernel-images-api, qui pilote la machine :
+    exécution de processus, système de fichiers, souris, clavier, capture et
+    enregistrement d'écran, Playwright. Ce serveur n'a aucune couche
+    d'identité. server/cmd/api/main.go monte un routeur chi dont la chaîne
+    r.Use( ne compte que chiMiddleware.RequestID, chiMiddleware.Logger,
+    chiMiddleware.Recoverer, une injection de logger, scaletozero.Middleware(stz),
+    api.TelemetryHTTPMiddleware, api.WebMCPRequestSizeMiddleware et
+    api.StrictBrowserReplBodyMiddleware : aucun ne lit de jeton, de clé ni de
+    cookie. Les gestionnaires de server/cmd/api/api ne contrôlent rien non
+    plus — ni Authorization, ni StatusUnauthorized, ni StatusForbidden n'y
+    figurent — et server/openapi.yaml ne déclare ni securitySchemes, ni
+    security, ni réponse 401 ou 403 sur aucun de ses 65 chemins.
+    NEKO_ADMIN_PASSWORD et KERNEL_INSTANCE_JWT sont des identifiants que le
+    serveur présente à d'autres services, pas des identifiants qu'il exige.
+    Il écoute sur toutes les interfaces : le champ Port est balisé
+    envconfig:"PORT" default:"10001" dans server/cmd/config/config.go et
+    l'adresse est fmt.Sprintf(":%d", config.Port). Les scripts de lancement
+    des deux images, images/chromium-headful/run-docker.sh et
+    images/chromium-headless/run-docker.sh, publient sans condition
+    « -p 444:10001 » : l'API sort sur le port 444 de l'hôte, toutes
+    interfaces, à côté des proxys DevTools (9222) et ChromeDriver (9224) ;
+    run-unikernel.sh la publie de même en « -p 444:10001/tls ».
+    Le constat se fait sur GET /spec.json, que le même routeur sert sans
+    rien déclencher : le gestionnaire rend
+    yaml.YAMLToJSON(serverpkg.OpenAPIYAML), la spécification OpenAPI embarquée
+    par //go:embed openapi.yaml, en application/json. La conversion trie les
+    clés : le document s'ouvre sur components, puis info — title « Kernel
+    Images API », version 0.1.0 —, openapi et paths. Relevé le 2026-12-13 sur
+    une réplique du routeur compilée depuis la branche main (chi v5.3.0,
+    ghodss/yaml v1.0.0) : 200, 266 525 octets, 65 chemins dont /process/exec
+    et /computer/click_mouse.
+  impact: |
+    Qui atteint le port tient la machine de l'agent. POST /process/exec
+    (« Execute a command synchronously ») et POST /process/spawn lancent la
+    commande de l'appelant dans le conteneur, sous l'utilisateur qu'il nomme
+    (as_user) ou sous root (as_root) — conteneur que run-docker.sh démarre
+    avec --privileged. GET /fs/read_file et PUT /fs/write_file lisent et
+    écrivent n'importe quel fichier, profil du navigateur compris : cookies,
+    sessions et identifiants des sites où l'agent est connecté.
+    POST /computer/click_mouse, /computer/type et /computer/screenshot
+    donnent la souris, le clavier et l'écran ; POST /playwright/execute
+    exécute du code contre le navigateur ; /recording/start et
+    /recording/download filment la session et rendent la vidéo. La sévérité
+    est critical : exécution de commandes à distance sans authentification,
+    et prise de contrôle des sessions web de l'agent.
+  remediation: |
+    Ne jamais publier le port de l'API sur une interface joignable. Les
+    scripts run-docker.sh publient « -p 444:10001 » sur toutes les
+    interfaces : lier la publication à la boucle locale —
+    « -p 127.0.0.1:444:10001 », et de même pour 9222 et 9224, qui donnent le
+    navigateur par DevTools et ChromeDriver — ou ne pas publier ces ports et
+    joindre le conteneur par un réseau privé. Le serveur n'a aucune option
+    d'authentification à activer (PORT ne règle que le port d'écoute) : le
+    contrôle d'accès ne peut venir que de ce qui l'entoure, un proxy qui
+    authentifie toutes les routes — /process, /fs, /computer, /playwright,
+    /recording comprises, pas seulement /spec.json — ou un pare-feu qui
+    restreint la source. Après une exposition, tenir le conteneur pour
+    compromis : le détruire, et révoquer les sessions et identifiants des
+    sites que le navigateur avait ouverts.
+  reference:
+    - https://github.com/kernel/kernel-images/blob/main/server/cmd/api/main.go
+    - https://github.com/kernel/kernel-images/blob/main/server/openapi.yaml
+    - https://github.com/kernel/kernel-images/blob/main/server/cmd/config/config.go
+    - https://github.com/kernel/kernel-images/blob/main/images/chromium-headful/run-docker.sh
+    - https://github.com/kernel/kernel-images/blob/main/images/chromium-headless/run-docker.sh
+  metadata:
+    max-request: 1
+    vendor: kernel
+    product: kernel-images
+  tags: ai,agents,browser,kernel-images,openapi,exposure,unauth,misconfig,rce
+
+http:
+  # Une seule lecture : la spécification que le serveur embarque et sert
+  # lui-même. Le gestionnaire convertit un tableau d'octets compilé dans le
+  # binaire ; il ne touche ni au navigateur, ni au disque, ni à l'écran.
+  #
+  # Rien d'autre n'est demandé. POST /process/exec, /process/spawn,
+  # PUT /fs/write_file, /computer/click_mouse ou /recording/start feraient
+  # agir la machine : c'est l'abus que le constat signale, pas ce qui
+  # l'établit. GET /spec.yaml rend le même document en YAML
+  # (application/vnd.oai.openapi) ; une seule des deux formes suffit, et le
+  # JSON est celle dont la forme est fixée par la conversion.
+  #
+  # Le port est celui de la cible : 10001 quand le serveur est joint
+  # directement, 444 quand il l'est par la publication de run-docker.sh.
+  - method: GET
+    path:
+      - "{{BaseURL}}/spec.json"
+
+    matchers-condition: and
+    matchers:
+      # Quatre expressions, et le corps doit porter les quatre. Des
+      # expressions plutôt que des mots parce que la conversion écrit compact
+      # et qu'un intermédiaire qui réindente ce qu'il relaie en ferait une
+      # autre forme : les \s* lisent les deux.
+      - type: regex
+        part: body
+        regex:
+          # L'ancrage : le document est la réponse entière, et s'ouvre sur
+          # l'une des quatre clés de la racine — components quand les clés
+          # sont triées, ce que fait la conversion ; openapi quand un relais
+          # les rend dans l'ordre du fichier. Il écarte la page HTML qui cite
+          # la spécification, le document rangé sous une clé étrangère et la
+          # spécification citée dans une chaîne.
+          - '^\s*\{\s*"(?:components|info|openapi|paths)"\s*:'
+          # Le titre nomme le produit.
+          - '"title"\s*:\s*"Kernel Images API"'
+          # Deux chemins propres au produit, déclarés comme clés de paths :
+          # l'exécution de commandes et le pilotage de la souris. Un titre
+          # recopié sans ces routes ne suffit pas.
+          - '"/process/exec"\s*:\s*\{'
+          - '"/computer/click_mouse"\s*:\s*\{'
+        condition: and
+
+      # Le gestionnaire a une branche d'échec — 500, « failed to convert
+      # YAML to JSON » — et un relais peut refuser : seul un 200 dit que la
+      # lecture anonyme a abouti.
+      - type: status
+        status:
+          - 200
+
+    extractors:
+      # La version que la spécification déclare (info.version).
+      - type: json
+        part: body
+        name: api_version
+        json:
+          - ".info.version"

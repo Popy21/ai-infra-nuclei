@@ -66872,3 +66872,482 @@ def test_piper_matcher_compiles_and_fires_against_a_live_server():
         assert not any(path.split("?", 1)[0] in PIPER_ACTION_ROUTES
                        for _, path, _, _ in seen), (
             "une sonde du pack appelle une route qui fait agir l'instance")
+
+
+# --------------------------------------------------------------------------
+# Kernel Images (kernel/kernel-images) : le serveur kernel-images-api des
+# images Chromium pour agents web écoute sur :10001 — publié en 444 par
+# run-docker.sh — et ne porte aucune authentification, sur aucune route.
+# GET /spec.json rend la spécification OpenAPI embarquée : son titre et deux
+# de ses chemins, l'exécution de commandes et la souris, nomment le produit.
+#
+# Ce que cette section amarre, et qui ne se devine pas :
+#
+#   - les extraits sont ceux d'une réplique lancée le 2026-12-13 : le routeur
+#     chi de server/cmd/api/main.go et ses deux gestionnaires de spec,
+#     recopiés et compilés avec server/openapi.yaml de la branche main, chi
+#     v5.3.0 et ghodss/yaml v1.0.0 (les versions de server/go.mod) ;
+#   - GET /spec.json y rend 200, application/json, 266 525 octets, sans saut
+#     de ligne final ; GET /spec.yaml rend le fichier embarqué, 324 685
+#     octets, en application/vnd.oai.openapi ;
+#   - yaml.YAMLToJSON trie les clés et écrit compact : la racine est
+#     components, info, openapi, paths — info n'arrive qu'à l'octet 199 605 —
+#     et le fichier YAML, lui, s'ouvre sur openapi ;
+#   - la conversion lit le YAML 1.1 : la propriété y de ClickMouseRequest
+#     sort sous la clé "true" et required vaut ["x",true] ;
+#   - chi rend « 404 page not found » en text/plain hors de ses routes, barre
+#     finale comprise, et un 405 vide avec Allow pour une autre méthode — un
+#     HEAD sur /spec.json compris ;
+#   - le template puis le pack entier (nuclei v3.6.2) ont été lancés contre
+#     la réplique : seul ce template conclut, une fois, avec « 0.1.0 », et
+#     son journal ne porte que des lectures.
+
+KERNEL_IMAGES_TEMPLATE = os.path.join(TEMPLATES_DIR, "exposure",
+                                      "kernel-images-api-exposed.yaml")
+
+KERNEL_IMAGES_ROUTE = "/spec.json"
+KERNEL_IMAGES_TITLE = "Kernel Images API"
+KERNEL_IMAGES_ACTION_ROUTES = (
+    "/process/exec", "/process/spawn", "/fs/write_file", "/fs/read_file",
+    "/computer/click_mouse", "/computer/screenshot", "/computer/type",
+    "/playwright/execute", "/recording/start")
+
+# Verbatim, réplique : trois entrées de paths et un schéma de components,
+# tels que /spec.json les écrit.
+KERNEL_IMAGES_EXEC_ITEM = (
+    '{"post":{"operationId":"processExec","requestBody":{"content":'
+    '{"application/json":{"schema":{"$ref":"#/components/schemas/Pr'
+    'ocessExecRequest"}}},"required":true},"responses":{"200":{"con'
+    'tent":{"application/json":{"schema":{"$ref":"#/components/sche'
+    'mas/ProcessExecResult"}}},"description":"Execution result"},"4'
+    '00":{"$ref":"#/components/responses/BadRequestError"},"422":{"'
+    'content":{"application/json":{"schema":{"$ref":"#/components/s'
+    'chemas/ProcessExecFailure"}}},"description":"Execution stopped'
+    '. The response includes captured output and must not be retrie'
+    'd automatically."},"500":{"$ref":"#/components/responses/Inter'
+    'nalError"}},"summary":"Execute a command synchronously","x-tel'
+    'emetry-category":"platform"}}')
+KERNEL_IMAGES_CLICK_ITEM = (
+    '{"post":{"operationId":"clickMouse","requestBody":{"content":{'
+    '"application/json":{"schema":{"$ref":"#/components/schemas/Cli'
+    'ckMouseRequest"}}},"required":true},"responses":{"200":{"descr'
+    'iption":"Mouse action performed"},"400":{"$ref":"#/components/'
+    'responses/BadRequestError"},"500":{"$ref":"#/components/respon'
+    'ses/InternalError"}},"summary":"Simulate a mouse click action '
+    'on the host computer","x-telemetry-category":"control"}}')
+KERNEL_IMAGES_LIST_ITEM = (
+    '{"get":{"operationId":"listRecorders","responses":{"200":{"con'
+    'tent":{"application/json":{"schema":{"items":{"$ref":"#/compon'
+    'ents/schemas/RecorderInfo"},"type":"array"}}},"description":"L'
+    'ist of recorders"},"500":{"$ref":"#/components/responses/Inter'
+    'nalError"}},"summary":"List all recorders","x-telemetry-catego'
+    'ry":"platform"}}')
+KERNEL_IMAGES_CLICK_SCHEMA = (
+    '{"additionalProperties":false,"properties":{"button":{"descrip'
+    'tion":"Mouse button to interact with","enum":["left","right","'
+    'middle","back","forward"],"type":"string"},"click_type":{"desc'
+    'ription":"Type of click action","enum":["down","up","click"],"'
+    'type":"string"},"hold_keys":{"description":"Modifier keys to h'
+    'old during the click","items":{"type":"string"},"type":"array"'
+    '},"num_clicks":{"default":1,"description":"Number of times to '
+    'repeat the click","type":"integer"},"true":{"description":"Y c'
+    'oordinate of the click position","type":"integer"},"x":{"descr'
+    'iption":"X coordinate of the click position","type":"integer"}'
+    '},"required":["x",true],"type":"object"}')
+
+
+def kernel_images_spec(paths=None, title=KERNEL_IMAGES_TITLE,
+                       order=("components", "info", "openapi", "paths")):
+    """
+    Le document de GET /spec.json réduit à quatre extraits, écrit comme
+    yaml.YAMLToJSON l'écrit : clés triées, compact, sans saut de ligne final.
+    Le vrai fait 266 525 octets et 65 chemins.
+    """
+    if paths is None:
+        paths = (("/computer/click_mouse", KERNEL_IMAGES_CLICK_ITEM),
+                 ("/process/exec", KERNEL_IMAGES_EXEC_ITEM),
+                 ("/recording/list", KERNEL_IMAGES_LIST_ITEM))
+    parts = {
+        "components": ('{"schemas":{"ClickMouseRequest":'
+                       + KERNEL_IMAGES_CLICK_SCHEMA + "}}"),
+        "info": '{"title":%s,"version":"0.1.0"}' % json.dumps(title),
+        "openapi": '"3.1.0"',
+        "paths": "{" + ",".join('"%s":%s' % item for item in paths) + "}",
+    }
+    return "{" + ",".join('"%s":%s' % (key, parts[key])
+                          for key in order) + "}"
+
+
+KERNEL_IMAGES_SPEC_BODY = kernel_images_spec()
+# Un intermédiaire qui réindente, puis un relais qui rend les clés dans
+# l'ordre du fichier YAML.
+KERNEL_IMAGES_REINDENTED_BODY = (
+    json.dumps(json.loads(KERNEL_IMAGES_SPEC_BODY), indent=2) + "\n")
+KERNEL_IMAGES_FILE_ORDER_BODY = kernel_images_spec(
+    order=("openapi", "info", "paths", "components"))
+
+# Verbatim, réplique : GET /nope et GET /spec.json/ (404), et le début de
+# GET /spec.yaml. La branche d'échec du gestionnaire, elle, est lue dans la
+# source : http.Error(w, "failed to convert YAML to JSON", 500).
+KERNEL_IMAGES_NOT_FOUND_BODY = "404 page not found\n"
+KERNEL_IMAGES_CONVERT_FAILED_BODY = "failed to convert YAML to JSON\n"
+KERNEL_IMAGES_YAML_HEAD_BODY = (
+    "openapi: 3.1.0\ninfo:\n  title: Kernel Images API\n  version: 0.1.0\n"
+    "paths:\n  /recording/start:\n    post:\n"
+    "      summary: Start a screen recording. Only one recording per ID can "
+    "be registered at a time.\n"
+    "  /process/exec:\n    post:\n"
+    "      summary: Execute a command synchronously\n"
+    "  /computer/click_mouse:\n    post:\n"
+    "      summary: Simulate a mouse click action on the host computer\n")
+
+# Le document rangé sous une clé étrangère, cité dans une chaîne, cité dans
+# une page.
+KERNEL_IMAGES_WRAPPED_BODY = '{"spec":' + KERNEL_IMAGES_SPEC_BODY + "}"
+KERNEL_IMAGES_QUOTED_IN_JSON_BODY = json.dumps(
+    {"body": KERNEL_IMAGES_SPEC_BODY}, separators=(",", ":"))
+KERNEL_IMAGES_QUOTED_IN_HTML_BODY = (
+    "<html><body><pre>" + KERNEL_IMAGES_SPEC_BODY + "</pre></body></html>")
+# Le titre sans l'une des deux routes, puis sans aucune.
+KERNEL_IMAGES_NO_EXEC_BODY = kernel_images_spec(paths=(
+    ("/computer/click_mouse", KERNEL_IMAGES_CLICK_ITEM),
+    ("/recording/list", KERNEL_IMAGES_LIST_ITEM)))
+KERNEL_IMAGES_NO_CLICK_BODY = kernel_images_spec(paths=(
+    ("/process/exec", KERNEL_IMAGES_EXEC_ITEM),
+    ("/recording/list", KERNEL_IMAGES_LIST_ITEM)))
+KERNEL_IMAGES_TITLE_ONLY_BODY = kernel_images_spec(paths=(
+    ("/recording/list", KERNEL_IMAGES_LIST_ITEM),))
+# Les deux routes sous un autre titre : un autre serveur de contrôle
+# d'ordinateur, ou un dérivé renommé — le template ne nomme pas Kernel Images
+# sans son titre.
+KERNEL_IMAGES_OTHER_TITLE_BODY = kernel_images_spec(title="Sandbox API")
+# Le titre, et les deux routes citées dans une description plutôt que
+# déclarées comme chemins.
+KERNEL_IMAGES_ROUTES_IN_PROSE_BODY = (
+    '{"info":{"description":"Proxies /process/exec and '
+    '/computer/click_mouse of the Kernel Images API","title":"Kernel Images '
+    'API","version":"0.1.0"},"openapi":"3.1.0","paths":{"/health":{"get":'
+    '{"responses":{"200":{"description":"ok"}}}}}}')
+# La spécification d'un service FastAPI quelconque.
+KERNEL_IMAGES_OTHER_OPENAPI_BODY = (
+    '{"openapi":"3.1.0","info":{"title":"FastAPI","version":"0.1.0"},'
+    '"paths":{"/health":{"get":{"summary":"Health","operationId":'
+    '"health_health_get","responses":{"200":{"description":"Successful '
+    'Response","content":{"application/json":{"schema":{}}}}}}}}}')
+# Le refus d'un proxy placé devant l'instance.
+KERNEL_IMAGES_PROXY_DENIED_BODY = (
+    '<html><head><title>401 Authorization Required</title></head>'
+    '<body><center><h1>401 Authorization Required</h1></center></body></html>')
+
+
+def kernel_images_block():
+    doc = load(KERNEL_IMAGES_TEMPLATE)
+    blocks = [b for b in (doc.get("http") or [])
+              if "{{BaseURL}}%s" % KERNEL_IMAGES_ROUTE in (b.get("path") or [])]
+    assert blocks, "le template ne lit pas GET /spec.json"
+    return blocks[0]
+
+
+def kernel_images_fires(body, status=200):
+    """
+    Sémantique nuclei d'un bloc à une seule requête : chaque matcher est évalué
+    contre la part qu'il déclare, et matchers-condition les joint.
+    """
+    block = kernel_images_block()
+
+    verdicts = []
+    for matcher in block.get("matchers") or []:
+        if matcher.get("type") == "status":
+            verdicts.append(status in (matcher.get("status") or []))
+        else:
+            assert matcher.get("part") == "body", matcher
+            verdicts.append(body_matcher_hits(matcher, body))
+    assert verdicts, "bloc sans matcher"
+
+    if block.get("matchers-condition") == "or":
+        return any(verdicts)
+    return all(verdicts)
+
+
+def test_kernel_images_fixtures_hold_the_excerpts_read_on_the_replica():
+    for body, size, digest in (
+            (KERNEL_IMAGES_EXEC_ITEM, 711,
+             "683f350f79ee985648711ae53afc088eb649b5fcb208b47007c3f0d7fcd4f3a9"),
+            (KERNEL_IMAGES_CLICK_ITEM, 428,
+             "9d10dbe84350f1f750a6103c44b49963eeda902d8e9e0a175988d1856818c8d6"),
+            (KERNEL_IMAGES_LIST_ITEM, 326,
+             "b5e7fd3f07186ba778d39502359ab3aab473ee2cc06592fa7a4a027950bb0e78"),
+            (KERNEL_IMAGES_CLICK_SCHEMA, 660,
+             "eb28ff489ec6bc027c4126b07333f3da496f20beca0c54f8d02888f6d369fe7d")):
+        assert len(body.encode()) == size, "la taille relevée sur la réplique"
+        assert hashlib.sha256(body.encode()).hexdigest() == digest, (
+            "l'extrait n'est plus, octet pour octet, celui que la réplique a "
+            "rendu")
+
+    spec = json.loads(KERNEL_IMAGES_SPEC_BODY)
+    assert list(spec) == ["components", "info", "openapi", "paths"], (
+        "les clés de la racine, dans l'ordre où la conversion les trie")
+    assert spec["info"] == {"title": KERNEL_IMAGES_TITLE, "version": "0.1.0"}
+    assert spec["openapi"] == "3.1.0"
+    assert KERNEL_IMAGES_SPEC_BODY.startswith('{"components":{')
+    assert not KERNEL_IMAGES_SPEC_BODY.endswith("\n")
+    assert list(spec["paths"]) == sorted(spec["paths"])
+    assert list(spec["paths"]["/process/exec"]) == ["post"]
+    assert (spec["paths"]["/process/exec"]["post"]["summary"]
+            == "Execute a command synchronously")
+    assert list(spec["paths"]["/computer/click_mouse"]) == ["post"]
+    assert list(spec["paths"]["/recording/list"]) == ["get"]
+    click = spec["components"]["schemas"]["ClickMouseRequest"]
+    assert "true" in click["properties"] and "y" not in click["properties"], (
+        "yaml.YAMLToJSON lit la clé y du fichier comme un booléen YAML 1.1")
+    assert click["required"] == ["x", True]
+    assert "securitySchemes" not in spec["components"]
+    assert "security" not in spec
+
+    assert json.loads(KERNEL_IMAGES_REINDENTED_BODY) == spec
+    assert list(json.loads(KERNEL_IMAGES_FILE_ORDER_BODY)) == [
+        "openapi", "info", "paths", "components"]
+    assert json.loads(KERNEL_IMAGES_FILE_ORDER_BODY) == spec
+    assert json.loads(KERNEL_IMAGES_WRAPPED_BODY) == {"spec": spec}
+    assert json.loads(KERNEL_IMAGES_QUOTED_IN_JSON_BODY) == {
+        "body": KERNEL_IMAGES_SPEC_BODY}
+    for body, missing in (
+            (KERNEL_IMAGES_NO_EXEC_BODY, {"/process/exec"}),
+            (KERNEL_IMAGES_NO_CLICK_BODY, {"/computer/click_mouse"}),
+            (KERNEL_IMAGES_TITLE_ONLY_BODY,
+             {"/process/exec", "/computer/click_mouse"})):
+        other = json.loads(body)
+        assert other["info"]["title"] == KERNEL_IMAGES_TITLE
+        assert set(spec["paths"]) - set(other["paths"]) == missing
+    assert json.loads(KERNEL_IMAGES_OTHER_TITLE_BODY)["paths"] == spec["paths"]
+    assert (json.loads(KERNEL_IMAGES_ROUTES_IN_PROSE_BODY)["info"]["title"]
+            == KERNEL_IMAGES_TITLE)
+
+
+def test_kernel_images_probe_reads_the_spec_and_nothing_that_acts():
+    doc = load(KERNEL_IMAGES_TEMPLATE)
+    assert request_routes(doc) == {("GET", KERNEL_IMAGES_ROUTE)}, (
+        "le template ne lit que GET /spec.json : /process/exec exécuterait "
+        "une commande, /fs/write_file écrirait sur le disque, /computer/* "
+        "piloterait l'écran de l'agent, /recording/start le filmerait")
+    assert len(doc["http"]) == 1
+    block = kernel_images_block()
+    assert str(block.get("method", "GET")).upper() == "GET", (
+        "chi rend un 405 à toute autre méthode, HEAD compris")
+    assert block.get("path") == ["{{BaseURL}}%s" % KERNEL_IMAGES_ROUTE], (
+        "sans barre finale : /spec.json/ rend un 404")
+    assert not block.get("body") and not block.get("raw")
+    assert not block.get("headers"), (
+        "aucun en-tête : c'est l'accès anonyme direct qui est constaté")
+    assert not block.get("redirects") and not block.get("host-redirects")
+
+    info = doc["info"]
+    meta = info.get("metadata") or {}
+    assert meta.get("max-request") == 1
+    assert meta.get("vendor") == "kernel"
+    assert meta.get("product") == "kernel-images"
+    assert info["severity"] == "critical", (
+        "critical : exécution de commandes sans authentification")
+    description = re.sub(r"\s+", " ", info["description"])
+    for marker in (
+            "kernel/kernel-images", "server/cmd/api/main.go",
+            "chiMiddleware.RequestID", "scaletozero.Middleware(stz)",
+            "api.StrictBrowserReplBodyMiddleware", "securitySchemes",
+            'envconfig:"PORT" default:"10001"',
+            'fmt.Sprintf(":%d", config.Port)', "-p 444:10001",
+            "yaml.YAMLToJSON(serverpkg.OpenAPIYAML)",
+            "//go:embed openapi.yaml", "266 525", "9222", "9224"):
+        assert marker in description, f"la description perd {marker}"
+    impact = re.sub(r"\s+", " ", info["impact"])
+    for marker in ("POST /process/exec", "as_root", "--privileged",
+                   "GET /fs/read_file", "PUT /fs/write_file",
+                   "/computer/click_mouse", "/playwright/execute",
+                   "/recording/start"):
+        assert marker in impact, f"l'impact perd {marker}"
+    remediation = re.sub(r"\s+", " ", info["remediation"])
+    for marker in ("-p 127.0.0.1:444:10001", "9222", "9224", "proxy"):
+        assert marker in remediation, f"la remédiation perd {marker}"
+
+
+def test_kernel_images_matcher_rests_on_the_title_and_two_product_routes():
+    block = kernel_images_block()
+    assert block.get("matchers-condition") == "and"
+    matchers = block.get("matchers") or []
+    assert [m.get("type") for m in matchers] == ["regex", "status"]
+    assert matchers[0].get("condition") == "and"
+    assert matchers[1].get("status") == [200]
+    expressions = matchers[0].get("regex") or []
+    assert len(expressions) == 4
+    assert expressions[0].startswith("^"), (
+        "l'ancrage : le document est la réponse entière")
+    assert any(KERNEL_IMAGES_TITLE in e for e in expressions[1:])
+    assert any('"/process/exec"' in e for e in expressions[1:])
+    assert any('"/computer/click_mouse"' in e for e in expressions[1:])
+
+    for body, why in (
+            (KERNEL_IMAGES_SPEC_BODY, "le document de la réplique"),
+            (KERNEL_IMAGES_REINDENTED_BODY, "le document réindenté"),
+            (KERNEL_IMAGES_FILE_ORDER_BODY,
+             "les clés dans l'ordre du fichier"),
+            (KERNEL_IMAGES_SPEC_BODY + "\n", "un saut de ligne ajouté")):
+        assert kernel_images_fires(body), (
+            f"le template ne reconnaît pas {why}")
+
+    for status in (401, 403, 404, 500, 502):
+        assert not kernel_images_fires(KERNEL_IMAGES_SPEC_BODY,
+                                       status=status), (
+            f"le template conclut sur un {status}")
+    for body, why in (
+            ("", "un corps vide"),
+            ("{}", "un objet vide"),
+            (KERNEL_IMAGES_NOT_FOUND_BODY, "le 404 de chi"),
+            (KERNEL_IMAGES_CONVERT_FAILED_BODY, "l'échec de la conversion"),
+            (KERNEL_IMAGES_YAML_HEAD_BODY, "la spécification en YAML"),
+            (KERNEL_IMAGES_PROXY_DENIED_BODY, "le refus d'un proxy"),
+            (KERNEL_IMAGES_WRAPPED_BODY, "le document sous une clé étrangère"),
+            (KERNEL_IMAGES_QUOTED_IN_JSON_BODY, "le document cité en chaîne"),
+            (KERNEL_IMAGES_QUOTED_IN_HTML_BODY, "une page HTML qui le cite"),
+            (KERNEL_IMAGES_NO_EXEC_BODY, "un titre sans /process/exec"),
+            (KERNEL_IMAGES_NO_CLICK_BODY,
+             "un titre sans /computer/click_mouse"),
+            (KERNEL_IMAGES_TITLE_ONLY_BODY, "le titre seul"),
+            (KERNEL_IMAGES_OTHER_TITLE_BODY, "les routes sous un autre titre"),
+            (KERNEL_IMAGES_ROUTES_IN_PROSE_BODY,
+             "les routes citées dans une description"),
+            (KERNEL_IMAGES_OTHER_OPENAPI_BODY,
+             "la spécification d'un autre service")):
+        assert not kernel_images_fires(body), f"le template conclut sur {why}"
+
+
+def test_kernel_images_extracts_the_declared_api_version():
+    extractors = kernel_images_block().get("extractors") or []
+    assert [(e.get("type"), e.get("part"), e.get("name"), e.get("json"))
+            for e in extractors] == [
+        ("json", "body", "api_version", [".info.version"])], (
+        "un seul extracteur : la version que la spécification déclare")
+
+
+@pytest.mark.skipif(shutil.which("nuclei") is None, reason="nuclei absent")
+def test_kernel_images_matcher_compiles_and_fires_against_a_live_server():
+    """
+    `kernel_images_fires` rejoue le matcher en Python : seul un scan contre un
+    vrai serveur dit que le moteur de nuclei lit les expressions pareil, que
+    l'extracteur rend la version, qu'il n'émet qu'un GET sur /spec.json —
+    jamais /process/exec ni aucune route qui agit —, et qu'aucune autre sonde
+    du pack ne conclut sur une instance Kernel Images.
+
+    Le serveur de test répond comme la réplique a répondu : 404 texte hors
+    des routes, 405 vide avec Allow pour une autre méthode.
+    """
+    def scan(payload, status=200, templates=KERNEL_IMAGES_TEMPLATE):
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                length = int(self.headers.get("content-length") or 0)
+                if length:
+                    self.rfile.read(length)
+                seen.append((self.command, self.path,
+                             self.headers.get("Cookie"),
+                             self.headers.get("Authorization")))
+                path = self.path.split("?", 1)[0]
+                if path == KERNEL_IMAGES_ROUTE:
+                    if self.command == "GET":
+                        self.reply(status, payload, "application/json")
+                    else:
+                        self.reply(405, "", None, allow="GET")
+                elif path == "/spec.yaml":
+                    if self.command == "GET":
+                        self.reply(200, KERNEL_IMAGES_YAML_HEAD_BODY,
+                                   "application/vnd.oai.openapi")
+                    else:
+                        self.reply(405, "", None, allow="GET")
+                elif path in KERNEL_IMAGES_ACTION_ROUTES:
+                    # Jamais atteint par un scan : vérifié plus bas.
+                    self.reply(405, "", None, allow="POST")
+                else:
+                    self.reply(404, KERNEL_IMAGES_NOT_FOUND_BODY,
+                               "text/plain; charset=utf-8")
+
+            do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = do_GET
+            do_OPTIONS = do_GET
+
+            def reply(self, code, body, content_type, allow=None):
+                data = body.encode()
+                self.send_response_only(code)
+                if allow:
+                    self.send_header("Allow", allow)
+                if content_type:
+                    self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+
+        class Server(http.server.ThreadingHTTPServer):
+            # Sous le pack entier, nuclei ouvre plus de connexions à la fois
+            # que la file d'attente par défaut (5) n'en garde.
+            request_queue_size = 128
+            daemon_threads = True
+
+        server = Server(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            r = subprocess.run(
+                ["nuclei", "-t", templates,
+                 "-u", "http://127.0.0.1:%d" % server.server_port,
+                 "-duc", "-auth=false", "-jsonl", "-silent", "-omit-raw"],
+                capture_output=True, text=True, timeout=180,
+                stdin=subprocess.DEVNULL,
+            )
+        finally:
+            server.shutdown()
+            server.server_close()
+        assert r.returncode == 0, r.stdout + r.stderr
+        lines = [json.loads(line) for line in r.stdout.splitlines()
+                 if line.strip()]
+        return seen, [(item.get("template-id"),
+                       sorted(item.get("extracted-results") or []))
+                      for item in lines]
+
+    seen, hits = scan(KERNEL_IMAGES_SPEC_BODY)
+    assert seen == [("GET", KERNEL_IMAGES_ROUTE, None, None)], (
+        f"un GET sur /spec.json, sans cookie ni autorisation — {seen}")
+    assert hits == [("kernel-images-api-exposed", ["0.1.0"])], hits
+
+    for payload in (KERNEL_IMAGES_REINDENTED_BODY,
+                    KERNEL_IMAGES_FILE_ORDER_BODY):
+        seen, hits = scan(payload)
+        assert hits == [("kernel-images-api-exposed", ["0.1.0"])], (
+            payload[:80], hits)
+        assert not any(command != "GET" or path != KERNEL_IMAGES_ROUTE
+                       for command, path, _, _ in seen), seen
+
+    for payload, status in (
+            (KERNEL_IMAGES_SPEC_BODY, 401),
+            (KERNEL_IMAGES_CONVERT_FAILED_BODY, 500),
+            (KERNEL_IMAGES_NOT_FOUND_BODY, 404),
+            (KERNEL_IMAGES_YAML_HEAD_BODY, 200),
+            (KERNEL_IMAGES_WRAPPED_BODY, 200),
+            (KERNEL_IMAGES_QUOTED_IN_JSON_BODY, 200),
+            (KERNEL_IMAGES_NO_EXEC_BODY, 200),
+            (KERNEL_IMAGES_OTHER_TITLE_BODY, 200),
+            (KERNEL_IMAGES_ROUTES_IN_PROSE_BODY, 200),
+            (KERNEL_IMAGES_OTHER_OPENAPI_BODY, 200)):
+        _, hits = scan(payload, status=status)
+        assert hits == [], (payload[:80], hits)
+
+    # Le pack entier contre le même serveur : seul ce template conclut, et
+    # personne n'appelle une route qui fait agir la machine.
+    seen, hits = scan(KERNEL_IMAGES_SPEC_BODY, templates=TEMPLATES_DIR)
+    assert [template for template, _ in hits] == [
+        "kernel-images-api-exposed"], hits
+    assert not any(path.split("?", 1)[0] in KERNEL_IMAGES_ACTION_ROUTES
+                   for _, path, _, _ in seen), (
+        "une sonde du pack appelle une route qui fait agir l'instance")

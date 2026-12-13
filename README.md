@@ -29,7 +29,7 @@ est ouvert.
 amont.
 
 <!-- couverture -->
-182 templates, 179 produits.
+183 templates, 180 produits.
 
 | Produit | Template | Sévérité |
 | --- | --- | --- |
@@ -99,6 +99,7 @@ amont.
 | jupyter_server | [`jupyter-no-token`](templates/exposure/jupyter-no-token.yaml) | critical |
 | kaito-ragengine | [`kaito-ragengine-documents-exposed`](templates/exposure/kaito-ragengine-documents-exposed.yaml) | high |
 | kedro-viz | [`kedro-viz-exposed`](templates/exposure/kedro-viz-exposed.yaml) | medium |
+| kernel-images | [`kernel-images-api-exposed`](templates/exposure/kernel-images-api-exposed.yaml) | critical |
 | khoj | [`khoj-user-info-exposed`](templates/exposure/khoj-user-info-exposed.yaml) | high |
 | koboldcpp | [`koboldcpp-server-exposed`](templates/exposure/koboldcpp-server-exposed.yaml) | high |
 | kokoro-fastapi | [`kokoro-fastapi-exposed`](templates/exposure/kokoro-fastapi-exposed.yaml) | medium |
