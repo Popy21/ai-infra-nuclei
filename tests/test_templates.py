@@ -67351,3 +67351,530 @@ def test_kernel_images_matcher_compiles_and_fires_against_a_live_server():
     assert not any(path.split("?", 1)[0] in KERNEL_IMAGES_ACTION_ROUTES
                    for _, path, _, _ in seen), (
         "une sonde du pack appelle une route qui fait agir l'instance")
+
+
+# --------------------------------------------------------------------------
+# bolt.diy (stackblitz-labs/bolt.diy) : générateur d'applications web piloté
+# par LLM, auto-hébergé, servi par React Router sur un worker workerd. Aucune
+# route n'exige d'identité ; GET /api/configured-providers dit lesquels des
+# fournisseurs locaux l'opérateur a branchés côté serveur, et GET
+# /api/models?providers= rend l'inventaire des fournisseurs.
+#
+# Ce que cette section amarre, et qui ne se devine pas :
+#
+#   - les corps sont ceux de deux répliques lancées le 2026-12-16 depuis la
+#     branche main (commit 5b1f276, workerd 1.20261116.1) : react-router dev,
+#     puis le build de production servi par vite preview comme dans l'image,
+#     clés passées en variables du processus comme le fait docker-compose ;
+#   - /api/configured-providers ne couvre que LOCAL_PROVIDERS — OpenAILike,
+#     LMStudio, Ollama, dans cet ordre — et rend 216 octets quand OpenAILike
+#     et Ollama sont branchés, 204 quand aucun ne l'est ;
+#   - /api/models?providers= rend 19 525 octets, modelList vide, 22
+#     fournisseurs : en ordre d'export sous le serveur de développement
+#     (Anthropic d'abord), en ordre alphabétique sous le build (AmazonBedrock
+#     d'abord). icon et labelForGetApiKey n'existent que pour Ollama et
+#     LMStudio, getApiKeyLink manque à OpenAILike ;
+#   - nuclei émet « /api/models?providers », sans le signe égal, et la
+#     réplique rend le même document ; sans la liste vide, le loader appelle
+#     chaque fournisseur avec les clés du serveur ;
+#   - hors de ses routes, le serveur rend 404 en text/html — la page de
+#     l'application ;
+#   - sur les deux répliques, un POST /api/llmcall anonyme est parti vers le
+#     fournisseur avec la clé OPENAI_LIKE_API_KEY du serveur — c'est
+#     l'impact, et le template ne l'appelle jamais ;
+#   - le template puis le pack entier (nuclei v3.6.2) ont été lancés contre le
+#     build de production : seul ce template conclut, avec OpenAILike et
+#     Ollama.
+
+BOLT_DIY_TEMPLATE = os.path.join(TEMPLATES_DIR, "exposure",
+                                 "bolt-diy-configured-providers-exposed.yaml")
+
+BOLT_DIY_PROVIDERS_ROUTE = "/api/configured-providers"
+BOLT_DIY_MODELS_ROUTE = "/api/models?providers="
+# Ce que nuclei met réellement sur le fil pour la seconde route.
+BOLT_DIY_MODELS_WIRE_PATH = "/api/models?providers"
+BOLT_DIY_ACTION_ROUTES = (
+    "/api/chat", "/api/llmcall", "/api/enhancer", "/api/netlify-deploy",
+    "/api/vercel-deploy", "/api/supabase/query", "/api/mcp-update-config",
+    "/api/bug-report", "/api/update")
+
+# Verbatim, réplique : GET /api/configured-providers, OpenAILike et Ollama
+# branchés par l'environnement, puis aucun fournisseur branché.
+BOLT_DIY_PROVIDERS_CONFIGURED_BODY = (
+    '{"providers":[{"name":"OpenAILike","isConfigured":true,"configMethod":'
+    '"environment"},{"name":"LMStudio","isConfigured":false,"configMethod":'
+    '"none"},{"name":"Ollama","isConfigured":true,"configMethod":'
+    '"environment"}]}')
+BOLT_DIY_PROVIDERS_UNCONFIGURED_BODY = (
+    '{"providers":[{"name":"OpenAILike","isConfigured":false,"configMethod":'
+    '"none"},{"name":"LMStudio","isConfigured":false,"configMethod":"none"},'
+    '{"name":"Ollama","isConfigured":false,"configMethod":"none"}]}')
+
+# Verbatim, réplique : quatre entrées de providers — les trois fournisseurs
+# locaux et OpenRouter, qui est aussi defaultProvider — et l'entrée de
+# modelList que GET /api/models/OpenAILike a rendue.
+BOLT_DIY_OLLAMA_ENTRY = (
+    '{"name":"Ollama","staticModels":[],"getApiKeyLink":"https://ollama.com/'
+    'download","labelForGetApiKey":"Download Ollama","icon":"i-ph:cloud-arro'
+    'w-down"}')
+BOLT_DIY_LMSTUDIO_ENTRY = (
+    '{"name":"LMStudio","staticModels":[],"getApiKeyLink":"https://lmstudio.'
+    'ai/","labelForGetApiKey":"Get LMStudio","icon":"i-ph:cloud-arrow-down"}')
+BOLT_DIY_OPENAI_LIKE_ENTRY = '{"name":"OpenAILike","staticModels":[]}'
+BOLT_DIY_OPENROUTER_ENTRY = (
+    '{"name":"OpenRouter","staticModels":[{"name":"z-ai/glm-5.3-flash","label'
+    '":"GLM 5.3 Flash","provider":"OpenRouter","maxTokenAllowed":1310720,"max'
+    'CompletionTokens":16384},{"name":"anthropic/claude-3.5-sonnet","label":"'
+    'Claude 3.5 Sonnet","provider":"OpenRouter","maxTokenAllowed":200000},{"n'
+    'ame":"openai/gpt-4o","label":"GPT-4o","provider":"OpenRouter","maxTokenA'
+    'llowed":128000}],"getApiKeyLink":"https://openrouter.ai/settings/keys"}')
+BOLT_DIY_MODEL_ITEM = (
+    '{"name":"fake-model","label":"fake-model","provider":"OpenAILike",'
+    '"maxTokenAllowed":8000}')
+
+
+def bolt_diy_models(providers=None, model_list="[]",
+                    default=BOLT_DIY_OPENROUTER_ENTRY,
+                    order=("modelList", "providers", "defaultProvider")):
+    """
+    Le document de GET /api/models?providers= réduit à quatre fournisseurs,
+    écrit comme Response.json l'écrit : compact, dans l'ordre des clés de
+    l'objet littéral, sans saut de ligne final. Le vrai en compte 22.
+    """
+    if providers is None:
+        # L'ordre du build de production : alphabétique.
+        providers = (BOLT_DIY_LMSTUDIO_ENTRY, BOLT_DIY_OLLAMA_ENTRY,
+                     BOLT_DIY_OPENAI_LIKE_ENTRY, BOLT_DIY_OPENROUTER_ENTRY)
+    parts = {
+        "modelList": model_list,
+        "providers": "[" + ",".join(providers) + "]",
+        "defaultProvider": default,
+    }
+    return "{" + ",".join('"%s":%s' % (key, parts[key])
+                          for key in order if parts[key] is not None) + "}"
+
+
+BOLT_DIY_MODELS_BODY = bolt_diy_models()
+# L'ordre du serveur de développement : celui des exports de registry.ts.
+BOLT_DIY_MODELS_DEV_ORDER_BODY = bolt_diy_models(providers=(
+    BOLT_DIY_OLLAMA_ENTRY, BOLT_DIY_OPENROUTER_ENTRY,
+    BOLT_DIY_OPENAI_LIKE_ENTRY, BOLT_DIY_LMSTUDIO_ENTRY))
+# Une version qui ignore ?providers= rend une liste de modèles non vide.
+BOLT_DIY_MODELS_WITH_LIST_BODY = bolt_diy_models(
+    model_list="[" + BOLT_DIY_MODEL_ITEM + "]")
+# Un intermédiaire qui réindente ce qu'il relaie.
+BOLT_DIY_PROVIDERS_REINDENTED_BODY = (
+    json.dumps(json.loads(BOLT_DIY_PROVIDERS_CONFIGURED_BODY), indent=2)
+    + "\n")
+BOLT_DIY_MODELS_REINDENTED_BODY = (
+    json.dumps(json.loads(BOLT_DIY_MODELS_BODY), indent=2) + "\n")
+
+# Verbatim, réplique : GET /api/health, GET /api/check-env-key?provider=
+# OpenAILike, et le début de la page 404 du build de production.
+BOLT_DIY_HEALTH_BODY = (
+    '{"status":"healthy","timestamp":"2026-12-16T12:28:27.049Z"}')
+BOLT_DIY_CHECK_ENV_KEY_BODY = '{"isSet":true}'
+BOLT_DIY_NOT_FOUND_BODY = (
+    '<!DOCTYPE html><html lang="en" data-theme="light" data-color-theme="lig'
+    'ht" class="w-full h-full"><head><meta charSet="utf-8"/><meta name="view'
+    'port" content="width=device-width, initial-scale=1"/><link rel="icon" h'
+    'ref="/favicon.svg" type="image/svg+xml"/></head><body></body></html>')
+
+# Le document rangé sous une clé étrangère, cité dans une chaîne, cité dans
+# une page.
+BOLT_DIY_PROVIDERS_WRAPPED_BODY = (
+    '{"data":' + BOLT_DIY_PROVIDERS_CONFIGURED_BODY + "}")
+BOLT_DIY_PROVIDERS_QUOTED_IN_JSON_BODY = json.dumps(
+    {"body": BOLT_DIY_PROVIDERS_CONFIGURED_BODY}, separators=(",", ":"))
+BOLT_DIY_PROVIDERS_QUOTED_IN_HTML_BODY = (
+    "<html><body><pre>" + BOLT_DIY_PROVIDERS_CONFIGURED_BODY
+    + "</pre></body></html>")
+BOLT_DIY_MODELS_WRAPPED_BODY = '{"result":' + BOLT_DIY_MODELS_BODY + "}"
+# La même forme, sans OpenAILike : Ollama et LMStudio sont des noms que
+# d'autres produits portent aussi.
+BOLT_DIY_PROVIDERS_WITHOUT_OPENAI_LIKE_BODY = (
+    '{"providers":[{"name":"LMStudio","isConfigured":false,"configMethod":'
+    '"none"},{"name":"Ollama","isConfigured":true,"configMethod":'
+    '"environment"}]}')
+BOLT_DIY_MODELS_WITHOUT_OPENAI_LIKE_BODY = bolt_diy_models(providers=(
+    BOLT_DIY_LMSTUDIO_ENTRY, BOLT_DIY_OLLAMA_ENTRY,
+    BOLT_DIY_OPENROUTER_ENTRY))
+# Une valeur de configMethod que le produit n'écrit pas, un isConfigured en
+# chaîne, une entrée qui porte un champ de plus.
+BOLT_DIY_PROVIDERS_FOREIGN_METHOD_BODY = (
+    BOLT_DIY_PROVIDERS_CONFIGURED_BODY.replace('"environment"', '"cookie"'))
+BOLT_DIY_PROVIDERS_STRING_FLAG_BODY = (
+    BOLT_DIY_PROVIDERS_CONFIGURED_BODY.replace(':true,', ':"true",'))
+BOLT_DIY_PROVIDERS_EXTRA_FIELD_BODY = (
+    BOLT_DIY_PROVIDERS_CONFIGURED_BODY.replace(
+        '"configMethod":"none"}',
+        '"configMethod":"none","baseUrl":"http://127.0.0.1:1234"}'))
+# Le trio amputé de defaultProvider, puis de modelList.
+BOLT_DIY_MODELS_NO_DEFAULT_BODY = bolt_diy_models(default=None)
+BOLT_DIY_MODELS_NO_LIST_BODY = bolt_diy_models(model_list=None)
+# La liste de modèles d'un autre produit, forme OpenAI.
+BOLT_DIY_OTHER_MODELS_BODY = (
+    '{"object":"list","data":[{"id":"llama3.1:8b","object":"model",'
+    '"created":1765886907,"owned_by":"library"}]}')
+
+
+def bolt_diy_block():
+    doc = load(BOLT_DIY_TEMPLATE)
+    blocks = [b for b in (doc.get("http") or [])
+              if "{{BaseURL}}%s" % BOLT_DIY_PROVIDERS_ROUTE
+              in (b.get("path") or [])]
+    assert blocks, "le template n'interroge pas GET /api/configured-providers"
+    return blocks[0]
+
+
+def bolt_diy_matcher():
+    found = [m for m in bolt_diy_block().get("matchers") or []
+             if m.get("name") == "bolt-diy-configured-providers"]
+    assert len(found) == 1, (
+        "matcher 'bolt-diy-configured-providers' absent ou en double")
+    return found[0]
+
+
+def bolt_diy_fires(providers, models):
+    """Deux requêtes, dans l'ordre du template : l'état, l'inventaire."""
+    return dsl_matcher_hits(bolt_diy_matcher(), [providers, models])
+
+
+def test_bolt_diy_fixtures_hold_the_bodies_read_on_the_replicas():
+    for body, size, digest in (
+            (BOLT_DIY_PROVIDERS_CONFIGURED_BODY, 216,
+             "bd1ecfc8565dd96617d29216f9fac054f01fd69bbd7c619edb5c7c66d3526567"),
+            (BOLT_DIY_PROVIDERS_UNCONFIGURED_BODY, 204,
+             "b0066f5d967b6336f77dbd090c2b514c55a48ec5eab144f02d05e6a787ed0a4b"),
+            (BOLT_DIY_OLLAMA_ENTRY, 150,
+             "abca082bc7799a475971aed2050cabf7a36fff75d38e11c2a30efce1e988dfce"),
+            (BOLT_DIY_LMSTUDIO_ENTRY, 142,
+             "ad15e65207c9d837432a10cdb5a33a594f9b5e6744a2182dbf7f7af338d787a2"),
+            (BOLT_DIY_OPENAI_LIKE_ENTRY, 39,
+             "3ac4cb212f53b7a44b4d4d701b74da725fd893f8429ad08e562a004226dcd297"),
+            (BOLT_DIY_OPENROUTER_ENTRY, 431,
+             "b8b5480b2a6d926ad2040b50a18f6c2676e42ce6c7ff347acd39667bf7399a87"),
+            (BOLT_DIY_MODEL_ITEM, 89,
+             "df37747c997cc11a440646bfbfc5b5f15105a69529ead29bb90256381dafbc6c")):
+        assert len(body.encode()) == size, "la taille relevée sur la réplique"
+        assert hashlib.sha256(body.encode()).hexdigest() == digest, (
+            "l'extrait n'est plus, octet pour octet, celui que la réplique a "
+            "rendu")
+
+    configured = json.loads(BOLT_DIY_PROVIDERS_CONFIGURED_BODY)
+    assert list(configured) == ["providers"]
+    assert [p["name"] for p in configured["providers"]] == [
+        "OpenAILike", "LMStudio", "Ollama"], "l'ordre de LOCAL_PROVIDERS"
+    for entry in configured["providers"]:
+        assert list(entry) == ["name", "isConfigured", "configMethod"]
+        assert entry["configMethod"] == (
+            "environment" if entry["isConfigured"] else "none")
+    unconfigured = json.loads(BOLT_DIY_PROVIDERS_UNCONFIGURED_BODY)
+    assert [p["name"] for p in unconfigured["providers"]] == [
+        p["name"] for p in configured["providers"]]
+    assert not any(p["isConfigured"] for p in unconfigured["providers"])
+
+    models = json.loads(BOLT_DIY_MODELS_BODY)
+    assert list(models) == ["modelList", "providers", "defaultProvider"], (
+        "l'ordre de l'objet que le loader passe à Response.json")
+    assert models["modelList"] == []
+    assert BOLT_DIY_MODELS_BODY.startswith('{"modelList":[],"providers":[{')
+    assert not BOLT_DIY_MODELS_BODY.endswith("\n")
+    assert models["defaultProvider"]["name"] == "OpenRouter"
+    for entry in models["providers"]:
+        assert list(entry)[:2] == ["name", "staticModels"]
+    assert "getApiKeyLink" not in json.loads(BOLT_DIY_OPENAI_LIKE_ENTRY)
+    assert json.loads(BOLT_DIY_MODELS_DEV_ORDER_BODY)["providers"][0][
+        "name"] == "Ollama"
+    assert (sorted(map(json.dumps, json.loads(
+        BOLT_DIY_MODELS_DEV_ORDER_BODY)["providers"]))
+        == sorted(map(json.dumps, models["providers"])))
+    assert json.loads(BOLT_DIY_MODELS_WITH_LIST_BODY)["modelList"] == [
+        json.loads(BOLT_DIY_MODEL_ITEM)]
+
+    assert json.loads(BOLT_DIY_PROVIDERS_REINDENTED_BODY) == configured
+    assert json.loads(BOLT_DIY_MODELS_REINDENTED_BODY) == models
+    assert json.loads(BOLT_DIY_PROVIDERS_WRAPPED_BODY) == {
+        "data": configured}
+    assert json.loads(BOLT_DIY_PROVIDERS_QUOTED_IN_JSON_BODY) == {
+        "body": BOLT_DIY_PROVIDERS_CONFIGURED_BODY}
+    assert json.loads(BOLT_DIY_MODELS_WRAPPED_BODY) == {"result": models}
+    assert "OpenAILike" not in BOLT_DIY_PROVIDERS_WITHOUT_OPENAI_LIKE_BODY
+    assert "OpenAILike" not in BOLT_DIY_MODELS_WITHOUT_OPENAI_LIKE_BODY
+    assert "cookie" in BOLT_DIY_PROVIDERS_FOREIGN_METHOD_BODY
+    assert '"true"' in BOLT_DIY_PROVIDERS_STRING_FLAG_BODY
+    assert "baseUrl" in BOLT_DIY_PROVIDERS_EXTRA_FIELD_BODY
+    assert list(json.loads(BOLT_DIY_MODELS_NO_DEFAULT_BODY)) == [
+        "modelList", "providers"]
+    assert list(json.loads(BOLT_DIY_MODELS_NO_LIST_BODY)) == [
+        "providers", "defaultProvider"]
+
+
+def test_bolt_diy_probe_reads_two_loaders_and_nothing_that_acts():
+    doc = load(BOLT_DIY_TEMPLATE)
+    assert request_routes(doc) == {("GET", BOLT_DIY_PROVIDERS_ROUTE),
+                                   ("GET", BOLT_DIY_MODELS_ROUTE)}, (
+        "deux lectures : /api/chat, /api/llmcall et /api/enhancer "
+        "généreraient aux frais de l'opérateur, les routes de déploiement "
+        "publieraient")
+    assert not any(route.split("?", 1)[0] == "/api/health"
+                   for _, route in request_routes(doc)), (
+        "/api/health ne nomme pas le produit")
+    assert len(doc["http"]) == 1
+    block = bolt_diy_block()
+    assert str(block.get("method", "GET")).upper() == "GET"
+    assert block.get("path") == [
+        "{{BaseURL}}%s" % BOLT_DIY_PROVIDERS_ROUTE,
+        "{{BaseURL}}%s" % BOLT_DIY_MODELS_ROUTE], (
+        "l'état est body_1, l'inventaire body_2 ; et la liste de "
+        "fournisseurs vide, sans quoi le loader appelle chacun d'eux avec "
+        "les clés du serveur")
+    assert block.get("req-condition") is True
+    assert not block.get("body") and not block.get("raw")
+    assert not block.get("headers"), (
+        "aucun en-tête : c'est l'accès anonyme direct qui est constaté — et "
+        "un cookie apiKeys ou providers changerait la réponse")
+    assert not block.get("redirects") and not block.get("host-redirects")
+
+    info = doc["info"]
+    meta = info.get("metadata") or {}
+    assert meta.get("max-request") == 2
+    assert meta.get("vendor") == "stackblitz"
+    assert meta.get("product") == "bolt.diy"
+    assert info["severity"] == "high", (
+        "high : les clés de l'opérateur servent tout appelant anonyme")
+    description = re.sub(r"\s+", " ", info["description"])
+    for marker in (
+            "stackblitz-labs/bolt.diy", "LOCAL_PROVIDERS", "OpenAILike",
+            "LMStudio", "Ollama", "OPENAI_LIKE_API_BASE_URL",
+            "OLLAMA_API_BASE_URL", "context.cloudflare.env", "process.env",
+            "withSecurity", "requireAuth", "cb3c536", "v1.0.1",
+            "BaseChat.tsx", "ENV HOST=0.0.0.0",
+            "vite preview --host 0.0.0.0 --port 5173 --strictPort",
+            "'5173:5173'", "5b1f276", "216", "204", "19 525"):
+        assert marker in description, f"la description perd {marker}"
+    impact = re.sub(r"\s+", " ", info["impact"])
+    for marker in ("POST /api/llmcall", "OPENAI_LIKE_API_KEY",
+                   "getProviderBaseUrlAndKey", "/api/chat", "/api/enhancer",
+                   "/api/check-env-key", "/api/netlify-deploy",
+                   "/api/vercel-deploy", "celui de l'appelant"):
+        assert marker in impact, f"l'impact perd {marker}"
+    remediation = re.sub(r"\s+", " ", info["remediation"])
+    for marker in ("127.0.0.1:5173:5173", "proxy", "révoquer"):
+        assert marker in remediation, f"la remédiation perd {marker}"
+
+
+def test_bolt_diy_matcher_needs_the_provider_state_and_the_inventory():
+    matchers = bolt_diy_block().get("matchers") or []
+    assert [m.get("type") for m in matchers] == ["dsl"]
+    matcher = bolt_diy_matcher()
+    assert matcher.get("condition") == "and"
+    expressions = matcher.get("dsl") or []
+    assert not any("status_code" in e for e in expressions), (
+        "le statut n'est lu nulle part : ce sont les deux corps qui séparent")
+    for key in ("isConfigured", "configMethod", "OpenAILike"):
+        assert any(key in e and "body_1" in e for e in expressions), (
+            f"aucune expression ne lit {key} dans l'état des fournisseurs")
+    for key in ("modelList", "providers", "defaultProvider", "staticModels"):
+        assert any(key in e and "body_2" in e for e in expressions), (
+            f"aucune expression ne lit {key} dans l'inventaire")
+
+    configured = (200, BOLT_DIY_PROVIDERS_CONFIGURED_BODY)
+    models = (200, BOLT_DIY_MODELS_BODY)
+    for first, second, why in (
+            (configured, models, "les deux corps relevés"),
+            ((200, BOLT_DIY_PROVIDERS_UNCONFIGURED_BODY), models,
+             "une instance sans fournisseur local branché"),
+            (configured, (200, BOLT_DIY_MODELS_DEV_ORDER_BODY),
+             "l'ordre du serveur de développement"),
+            (configured, (200, BOLT_DIY_MODELS_WITH_LIST_BODY),
+             "une liste de modèles non vide"),
+            ((200, BOLT_DIY_PROVIDERS_REINDENTED_BODY),
+             (200, BOLT_DIY_MODELS_REINDENTED_BODY), "les corps réindentés"),
+            ((200, BOLT_DIY_PROVIDERS_CONFIGURED_BODY + "\n"),
+             (200, BOLT_DIY_MODELS_BODY + "\n"), "un saut de ligne ajouté")):
+        assert bolt_diy_fires(first, second), (
+            f"le template ne reconnaît pas {why}")
+
+    not_found = (404, BOLT_DIY_NOT_FOUND_BODY)
+    for first, second, why in (
+            (not_found, not_found, "une application sans ces routes"),
+            (configured, not_found, "un inventaire absent"),
+            (not_found, models, "un état des fournisseurs absent"),
+            ((200, BOLT_DIY_HEALTH_BODY), (200, BOLT_DIY_HEALTH_BODY),
+             "la sonde de santé"),
+            ((200, BOLT_DIY_CHECK_ENV_KEY_BODY), models,
+             "la réponse de /api/check-env-key"),
+            ((200, BOLT_DIY_PROVIDERS_WRAPPED_BODY), models,
+             "l'état sous une clé étrangère"),
+            ((200, BOLT_DIY_PROVIDERS_QUOTED_IN_JSON_BODY), models,
+             "l'état cité dans une chaîne"),
+            ((200, BOLT_DIY_PROVIDERS_QUOTED_IN_HTML_BODY), models,
+             "une page HTML qui cite l'état"),
+            ((200, BOLT_DIY_PROVIDERS_WITHOUT_OPENAI_LIKE_BODY), models,
+             "un état sans OpenAILike"),
+            ((200, BOLT_DIY_PROVIDERS_FOREIGN_METHOD_BODY), models,
+             "un configMethod que le produit n'écrit pas"),
+            ((200, BOLT_DIY_PROVIDERS_STRING_FLAG_BODY), models,
+             "un isConfigured en chaîne"),
+            ((200, BOLT_DIY_PROVIDERS_EXTRA_FIELD_BODY), models,
+             "une entrée qui porte un autre champ"),
+            (configured, (200, BOLT_DIY_MODELS_WRAPPED_BODY),
+             "l'inventaire sous une clé étrangère"),
+            (configured, (200, BOLT_DIY_MODELS_WITHOUT_OPENAI_LIKE_BODY),
+             "un inventaire sans OpenAILike"),
+            (configured, (200, BOLT_DIY_MODELS_NO_DEFAULT_BODY),
+             "un inventaire sans defaultProvider"),
+            (configured, (200, BOLT_DIY_MODELS_NO_LIST_BODY),
+             "un inventaire sans modelList"),
+            (configured, (200, BOLT_DIY_OTHER_MODELS_BODY),
+             "la liste de modèles d'un autre produit"),
+            (configured, configured, "l'état servi sur les deux routes"),
+            (models, models, "l'inventaire servi sur les deux routes"),
+            (models, configured, "les deux corps intervertis"),
+            ((200, "{}"), (200, "{}"), "deux objets vides"),
+            ((200, ""), (200, ""), "deux corps vides")):
+        assert not bolt_diy_fires(first, second), (
+            f"le template conclut sur {why}")
+
+
+def test_bolt_diy_extracts_the_configured_local_providers():
+    extractors = bolt_diy_block().get("extractors") or []
+    assert [(e.get("type"), e.get("part"), e.get("name"), e.get("json"))
+            for e in extractors] == [
+        ("json", "body_1", "configured_local_providers",
+         [".providers[] | select(.isConfigured == true) | .name"])], (
+        "un seul extracteur : les fournisseurs branchés, lus dans l'état")
+    assert not extractors[0].get("internal")
+
+
+@pytest.mark.skipif(shutil.which("nuclei") is None, reason="nuclei absent")
+def test_bolt_diy_matcher_compiles_and_fires_against_a_live_server():
+    """
+    `bolt_diy_fires` rejoue le matcher en Python : seul un scan contre un
+    vrai serveur dit que le lexer de nuclei lit les motifs pareil, que
+    l'extracteur rend les fournisseurs branchés, que le moteur n'émet que les
+    deux GET — sans corps, sans cookie ni autorisation, jamais /api/llmcall
+    ni aucune route qui agit —, et qu'aucune autre sonde du pack ne conclut
+    sur une instance bolt.diy.
+
+    Le serveur de test répond comme la réplique a répondu : 404 text/html
+    hors des routes, les loaders à toute requête GET ou HEAD.
+    """
+    def scan(providers, models, templates=BOLT_DIY_TEMPLATE):
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                length = int(self.headers.get("content-length") or 0)
+                if length:
+                    self.rfile.read(length)
+                seen.append((self.command, self.path, length,
+                             self.headers.get("Cookie"),
+                             self.headers.get("Authorization")))
+                route = self.path.split("?", 1)[0]
+                if self.command not in ("GET", "HEAD"):
+                    # Jamais atteint par ce template : vérifié plus bas.
+                    self.reply(405, "Method not allowed", "text/plain")
+                elif route == BOLT_DIY_PROVIDERS_ROUTE:
+                    self.reply(*providers, "application/json")
+                elif route == "/api/models" or route.startswith(
+                        "/api/models/"):
+                    self.reply(*models, "application/json")
+                elif route == "/api/health":
+                    self.reply(200, BOLT_DIY_HEALTH_BODY, "application/json")
+                else:
+                    self.reply(404, BOLT_DIY_NOT_FOUND_BODY, "text/html")
+
+            do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = do_GET
+            do_OPTIONS = do_GET
+
+            def reply(self, code, body, content_type):
+                data = body.encode()
+                self.send_response_only(code)
+                self.send_header("Vary", "Origin")
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+
+        class Server(http.server.ThreadingHTTPServer):
+            # Le constat tient à deux requêtes, et sous le pack entier nuclei
+            # ouvre plus de connexions à la fois que la file d'attente par
+            # défaut (5) n'en garde.
+            request_queue_size = 128
+            daemon_threads = True
+
+        server = Server(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            r = subprocess.run(
+                ["nuclei", "-t", templates,
+                 "-u", "http://127.0.0.1:%d" % server.server_port,
+                 "-duc", "-auth=false", "-jsonl", "-silent", "-omit-raw"],
+                capture_output=True, text=True, timeout=180,
+                stdin=subprocess.DEVNULL,
+            )
+        finally:
+            server.shutdown()
+            server.server_close()
+        assert r.returncode == 0, r.stdout + r.stderr
+        lines = [json.loads(line) for line in r.stdout.splitlines()
+                 if line.strip()]
+        return seen, [(item.get("template-id"), item.get("matcher-name"),
+                       sorted(item.get("extracted-results") or []))
+                      for item in lines]
+
+    seen, hits = scan((200, BOLT_DIY_PROVIDERS_CONFIGURED_BODY),
+                      (200, BOLT_DIY_MODELS_BODY))
+    assert sorted(seen) == sorted([
+        ("GET", BOLT_DIY_PROVIDERS_ROUTE, 0, None, None),
+        ("GET", BOLT_DIY_MODELS_WIRE_PATH, 0, None, None)]), (
+        f"deux GET sans corps, sans cookie ni autorisation — {seen}")
+    assert hits == [("bolt-diy-configured-providers-exposed",
+                     "bolt-diy-configured-providers",
+                     sorted(["OpenAILike", "Ollama"]))], hits
+
+    _, hits = scan((200, BOLT_DIY_PROVIDERS_UNCONFIGURED_BODY),
+                   (200, BOLT_DIY_MODELS_DEV_ORDER_BODY))
+    assert hits == [("bolt-diy-configured-providers-exposed",
+                     "bolt-diy-configured-providers", [])], hits
+
+    _, hits = scan((200, BOLT_DIY_PROVIDERS_REINDENTED_BODY),
+                   (200, BOLT_DIY_MODELS_REINDENTED_BODY))
+    assert [name for _, name, _ in hits] == [
+        "bolt-diy-configured-providers"], hits
+
+    for providers, models in (
+            ((404, BOLT_DIY_NOT_FOUND_BODY), (404, BOLT_DIY_NOT_FOUND_BODY)),
+            ((200, BOLT_DIY_PROVIDERS_CONFIGURED_BODY),
+             (404, BOLT_DIY_NOT_FOUND_BODY)),
+            ((200, BOLT_DIY_PROVIDERS_WRAPPED_BODY),
+             (200, BOLT_DIY_MODELS_BODY)),
+            ((200, BOLT_DIY_PROVIDERS_WITHOUT_OPENAI_LIKE_BODY),
+             (200, BOLT_DIY_MODELS_BODY)),
+            ((200, BOLT_DIY_PROVIDERS_CONFIGURED_BODY),
+             (200, BOLT_DIY_MODELS_NO_DEFAULT_BODY)),
+            ((200, BOLT_DIY_PROVIDERS_CONFIGURED_BODY),
+             (200, BOLT_DIY_OTHER_MODELS_BODY))):
+        seen, hits = scan(providers, models)
+        assert hits == [], (providers[1][:60], models[1][:60], hits)
+        assert not any(command != "GET" or length
+                       for command, _, length, _, _ in seen), seen
+
+    # Le pack entier contre le même serveur : seul ce template conclut, et
+    # personne n'appelle une route qui fait générer ou publier l'instance.
+    seen, hits = scan((200, BOLT_DIY_PROVIDERS_CONFIGURED_BODY),
+                      (200, BOLT_DIY_MODELS_BODY), templates=TEMPLATES_DIR)
+    assert [template for template, _, _ in hits] == [
+        "bolt-diy-configured-providers-exposed"], hits
+    assert not any(path.split("?", 1)[0] in BOLT_DIY_ACTION_ROUTES
+                   for _, path, _, _, _ in seen), (
+        "une sonde du pack appelle une route qui fait agir l'instance")

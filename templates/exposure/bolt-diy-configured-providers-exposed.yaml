@@ -1,0 +1,155 @@
+id: bolt-diy-configured-providers-exposed
+
+info:
+  name: bolt.diy - Unauthenticated Configured LLM Providers Exposed
+  author: popy21
+  severity: high
+  description: |
+    bolt.diy (stackblitz-labs/bolt.diy, fork communautaire de
+    stackblitz/bolt.new) est un générateur d'applications web piloté par LLM,
+    multi-fournisseurs, auto-hébergé. Le serveur React Router qui le sert n'a
+    aucune couche d'identité : app/routes.ts déclare les routes /api/* une à
+    une, sans middleware, et ni api.configured-providers.ts ni api.models.ts
+    ne lisent de session, de mot de passe ou de jeton. Le seul enveloppement
+    des routes de génération, withSecurity (app/lib/security.ts), limite le
+    débit, filtre les méthodes, refuse un en-tête Origin étranger et pose
+    des en-têtes de sécurité — son option requireAuth n'est lue nulle part.
+    GET /api/configured-providers rend
+    {"providers":[{"name":…,"isConfigured":…,"configMethod":…}]} pour les
+    trois fournisseurs locaux de LOCAL_PROVIDERS — OpenAILike, LMStudio,
+    Ollama —, configMethod valant « environment » quand l'opérateur a posé
+    côté serveur l'URL (OPENAI_LIKE_API_BASE_URL, LMSTUDIO_API_BASE_URL,
+    OLLAMA_API_BASE_URL) ou la clé (OPENAI_LIKE_API_KEY) du fournisseur, lue
+    dans context.cloudflare.env, process.env et llmManager.env, et « none »
+    sinon. La route existe depuis le commit cb3c536 (2025-09-16) et dans les
+    versions v1.0.1 à v1.0.3 ; v1.0.0 et antérieures ne la servent pas.
+    GET /api/models?providers= — la requête de BaseChat.tsx, qui y met les
+    noms des fournisseurs actifs, ici avec une liste vide — rend
+    {"modelList":[],"providers":[…],"defaultProvider":{…}} : la liste vide
+    n'interroge aucun fournisseur, et providers énumère les 22 fournisseurs
+    enregistrés, chacun ouvert sur name et staticModels, defaultProvider
+    valant OpenRouter.
+    Le serveur écoute sur toutes les interfaces : le Dockerfile pose
+    ENV HOST=0.0.0.0 et EXPOSE 5173, le script dockerstart lance
+    « vite preview --host 0.0.0.0 --port 5173 --strictPort », et
+    docker-compose.yaml publie '5173:5173' sans aucune variable
+    d'authentification. Relevé le 2026-12-16 sur deux répliques de la
+    branche main (commit 5b1f276, workerd 1.20261116.1) — le serveur de
+    développement, et le build de production servi par vite preview comme
+    dans l'image, clés passées en variables du processus comme le fait
+    docker-compose : 200, application/json, 216 octets pour la première
+    route (204 sans aucun fournisseur branché), 19 525 pour la seconde, dont
+    seul l'ordre des fournisseurs change d'un serveur à l'autre.
+  impact: |
+    La première route dit, sans authentification, lesquels des fournisseurs
+    locaux l'opérateur a branchés côté serveur. La même application, sans
+    plus d'authentification, prête ces branchements à tout appelant : les
+    clés se résolvent dans l'ordre cookie de l'appelant, puis
+    context.cloudflare.env, puis process.env (getProviderBaseUrlAndKey,
+    base-provider.ts). Sur les deux répliques, un POST /api/llmcall anonyme,
+    sans cookie, est parti vers le fournisseur OpenAILike avec
+    « Authorization: Bearer » suivi de la clé OPENAI_LIKE_API_KEY du serveur,
+    et GET /api/models/OpenAILike a interrogé /v1/models avec la même clé.
+    Qui atteint le port génère donc du texte aux frais de l'opérateur, avec
+    chacune des clés posées côté serveur — Anthropic, OpenAI, OpenRouter et
+    les autres, que /api/check-env-key?provider= dit posées ou non
+    ({"isSet":true}) — par /api/chat, /api/llmcall et /api/enhancer, et
+    énumère les modèles de ses comptes par /api/models/<fournisseur>. Les
+    routes de déploiement (/api/netlify-deploy, /api/vercel-deploy) lisent,
+    elles, le jeton dans la requête : celui de l'appelant, pas un secret de
+    l'opérateur. Aucune de ces routes n'est appelée par ce
+    template, qui ne fait que deux lectures.
+  remediation: |
+    Ne jamais publier le port 5173 sur une interface joignable : remplacer
+    '5173:5173' par '127.0.0.1:5173:5173' dans docker-compose.yaml, ou ne pas
+    publier le port et joindre le conteneur par un réseau privé. bolt.diy n'a
+    aucune option d'authentification à activer : le contrôle d'accès ne peut
+    venir que d'un proxy qui authentifie toutes les routes — /api/chat,
+    /api/llmcall, /api/models et les routes de déploiement comprises, pas
+    seulement la page d'accueil — ou d'un pare-feu qui restreint la source.
+    Ne pas poser de clé de fournisseur dans l'environnement d'une instance
+    partagée : chaque utilisateur peut saisir la sienne dans l'interface, qui
+    la garde dans un cookie de son navigateur. Après une exposition, révoquer
+    et régénérer les clés posées côté serveur.
+  reference:
+    - https://github.com/stackblitz-labs/bolt.diy/blob/main/app/routes/api.configured-providers.ts
+    - https://github.com/stackblitz-labs/bolt.diy/blob/main/app/routes/api.models.ts
+    - https://github.com/stackblitz-labs/bolt.diy/blob/main/app/routes.ts
+    - https://github.com/stackblitz-labs/bolt.diy/blob/main/app/lib/security.ts
+    - https://github.com/stackblitz-labs/bolt.diy/blob/main/docker-compose.yaml
+  metadata:
+    max-request: 2
+    vendor: stackblitz
+    product: bolt.diy
+  tags: ai,llm,bolt-diy,exposure,unauth,misconfig
+
+http:
+  # Deux lectures, servies par deux loaders sans effet : la première calcule
+  # un état depuis l'environnement, la seconde rend des listes que le
+  # serveur garde en mémoire.
+  #
+  # « ?providers= » n'est pas un ornement : sans lui, le loader de
+  # /api/models appelle getDynamicModels() sur chacun des 22 fournisseurs,
+  # avec les clés du serveur — autant d'appels sortants déclenchés par la
+  # sonde, et une réponse qui attend le plus lent. La liste vide n'en
+  # déclenche aucun (relevé : aucun appel reçu par le fournisseur de la
+  # réplique, réponse en 81 ms). nuclei émet « ?providers », sans le signe
+  # égal : URLSearchParams lit la même valeur vide, et la réplique rend le
+  # même document, octet pour octet.
+  #
+  # Rien d'autre n'est demandé. POST /api/chat, /api/llmcall et
+  # /api/enhancer génèrent aux frais de l'opérateur, /api/netlify-deploy et
+  # /api/vercel-deploy publient : c'est l'abus que le constat signale, pas
+  # ce qui l'établit. /api/health ({"status":"healthy",…}) ne nomme pas le
+  # produit.
+  - method: GET
+    path:
+      - "{{BaseURL}}/api/configured-providers"
+      - "{{BaseURL}}/api/models?providers="
+
+    req-condition: true
+
+    matchers:
+      # Le code HTTP n'entre dans aucune expression : ce sont les deux corps
+      # qui séparent. Des expressions plutôt que des mots parce que
+      # Response.json écrit compact et qu'un intermédiaire qui réindente en
+      # ferait une autre forme : les \s* lisent les deux.
+      - type: dsl
+        name: bolt-diy-configured-providers
+        condition: and
+        dsl:
+          # Le document entier : un objet à la seule clé providers, dont
+          # chaque entrée porte, dans cet ordre, name, isConfigured — un
+          # booléen — et configMethod — « environment » ou « none ».
+          # L'ancrage aux deux bouts écarte la page HTML qui le cite, le
+          # document rangé sous une clé étrangère et la liste d'un autre
+          # produit qui aurait d'autres champs.
+          - 'regex("^\\{\\s*\"providers\"\\s*:\\s*\\[\\s*\\{\\s*\"name\"\\s*:\\s*\"[^\"]+\"\\s*,\\s*\"isConfigured\"\\s*:\\s*(?:true|false)\\s*,\\s*\"configMethod\"\\s*:\\s*\"(?:environment|none)\"\\s*\\}(?:\\s*,\\s*\\{\\s*\"name\"\\s*:\\s*\"[^\"]+\"\\s*,\\s*\"isConfigured\"\\s*:\\s*(?:true|false)\\s*,\\s*\"configMethod\"\\s*:\\s*\"(?:environment|none)\"\\s*\\})*\\s*\\]\\s*\\}$", trim_space(body_1))'
+
+          # OpenAILike, le nom que bolt.diy donne à son fournisseur
+          # « compatible OpenAI » : Ollama et LMStudio sont des noms que
+          # d'autres produits portent aussi.
+          - 'regex("\"name\"\\s*:\\s*\"OpenAILike\"\\s*,\\s*\"isConfigured\"\\s*:", body_1)'
+
+          # Le trio de /api/models, dans l'ordre de Response.json :
+          # modelList ouvre le document…
+          - 'regex("^\\{\\s*\"modelList\"\\s*:\\s*\\[", trim_space(body_2))'
+
+          # … providers suit, et ses entrées s'ouvrent sur name puis
+          # staticModels…
+          - 'regex("\\]\\s*,\\s*\"providers\"\\s*:\\s*\\[\\s*\\{\\s*\"name\"\\s*:\\s*\"[^\"]+\"\\s*,\\s*\"staticModels\"\\s*:\\s*\\[", body_2)'
+
+          # … et defaultProvider, de même forme, ferme le document.
+          - 'regex("\\]\\s*,\\s*\"defaultProvider\"\\s*:\\s*\\{\\s*\"name\"\\s*:\\s*\"[^\"]+\"\\s*,\\s*\"staticModels\"\\s*:\\s*\\[[\\s\\S]*\\}\\s*\\}$", trim_space(body_2))'
+
+          # Le même fournisseur du produit, dans l'inventaire.
+          - 'regex("\\{\\s*\"name\"\\s*:\\s*\"OpenAILike\"\\s*,\\s*\"staticModels\"\\s*:\\s*\\[", body_2)'
+
+    extractors:
+      # Les fournisseurs locaux que l'opérateur a branchés côté serveur : la
+      # donnée exposée. Vide — donc absent du rapport — quand aucun ne l'est.
+      - type: json
+        name: configured_local_providers
+        part: body_1
+        json:
+          - '.providers[] | select(.isConfigured == true) | .name'

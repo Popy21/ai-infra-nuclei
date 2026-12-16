@@ -29,7 +29,7 @@ est ouvert.
 amont.
 
 <!-- couverture -->
-183 templates, 180 produits.
+184 templates, 181 produits.
 
 | Produit | Template | Sévérité |
 | --- | --- | --- |
@@ -47,6 +47,7 @@ amont.
 | automatic1111-stable-diffusion-webui | [`automatic1111-api-exposed`](templates/exposure/automatic1111-api-exposed.yaml) | high |
 | bentoml | [`bentoml-yatai-exposed`](templates/exposure/bentoml-yatai-exposed.yaml) | high |
 | bifrost | [`bifrost-gateway-exposed`](templates/exposure/bifrost-gateway-exposed.yaml) | high |
+| bolt.diy | [`bolt-diy-configured-providers-exposed`](templates/exposure/bolt-diy-configured-providers-exposed.yaml) | high |
 | chainlit | [`chainlit-project-settings-exposed`](templates/exposure/chainlit-project-settings-exposed.yaml) | medium |
 | chat-ui | [`huggingface-chat-ui-models-exposed`](templates/exposure/huggingface-chat-ui-models-exposed.yaml) | high |
 | chatterbox-tts-server | [`chatterbox-tts-server-exposed`](templates/exposure/chatterbox-tts-server-exposed.yaml) | medium |
