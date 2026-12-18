@@ -1,0 +1,122 @@
+id: grobid-service-health-exposed
+
+info:
+  name: GROBID - Unauthenticated Service Health Exposed
+  author: popy21
+  severity: medium
+  description: |
+    GROBID (grobidOrg/grobid, ex-kermitt2/grobid) extrait par apprentissage
+    automatique l'en-tête, le texte intégral, les références et les
+    affiliations des PDF scientifiques vers du TEI/XML ; il sert d'étage
+    d'ingestion en amont de pipelines RAG documentaires. Son service,
+    grobid-service, est une application Dropwizard sans couche d'identité :
+    GrobidServiceApplication.java pose RESOURCES = "/api", monte Jersey par
+    environment.jersey().setUrlPattern(RESOURCES + "/*"), n'y inscrit que
+    GrobidMetricsFilter — métriques et journal d'accès —, aucun
+    AuthDynamicFeature, et le dit en commentaire : « GROBID is a stateless API
+    with no cookies/auth ». grobid-home/config/grobid.yaml ouvre
+    applicationConnectors en http sur le port 8070 et adminConnectors sur
+    8071, sans hôte de liaison, donc sur toutes les interfaces, avec
+    corsAllowedOrigins: "*" ; doc/Grobid-service.md ne décrit aucune
+    authentification.
+    Le constat se fait sur GET /api/health, la sonde de disponibilité que
+    HealthResource.java déclare par @Path("health") et @GET public Response
+    alive(), sans annotation de sécurité. Depuis la release 0.9.0 (pull
+    request 1373) et jusqu'à 0.9.1 et master, elle rend un objet JSON bâti
+    par ObjectNode, compact, dans l'ordre d'insertion : initialized, ready,
+    pool (initialized, active, idle, maxActive), models (loaded, failed,
+    totalLoaded, totalFailed), grobidHomeConfigured, puis initializationError
+    quand l'initialisation a échoué — avec 200 si le service est prêt et 503
+    sinon (int status = ready ? 200 : 503). Les deux codes disent la même
+    exposition : le 503 d'un modèle manquant est rendu à l'anonyme comme le
+    200. Avant 0.9.0, la même route rendait un 200 vide (Response.ok().build()),
+    que ce template ne lit pas. Relevé le 2026-12-18 sur une réplique —
+    HealthResource de la release 0.9.1 non retouché, Dropwizard 5.0.1, bloc
+    server: de grobid.yaml — : 200, application/json, 373 octets ; 503 et
+    « Models failed to load: fulltext » quand un modèle manque.
+  impact: |
+    Tout le service est servi sous le même /api/* sans filtre
+    d'authentification : qui lit /api/health peut aussi soumettre des
+    documents à POST /api/processFulltextDocument,
+    /api/processHeaderDocument ou /api/processReferences et faire tourner les
+    modèles — CPU, GPU et mémoire de l'instance, jusqu'à épuiser le pool
+    d'engines (maxActive) dont la sonde publie l'occupation — et lancer un
+    entraînement par POST /api/modelTraining. La sonde elle-même livre
+    l'inventaire des modèles chargés et de leur moteur (wapiti, delft), les
+    modèles en échec avec leur message d'erreur, et initializationError, qui
+    peut porter le message d'une exception d'initialisation.
+  remediation: |
+    Ne pas publier les ports 8070 et 8071 sur une interface joignable :
+    lier les connecteurs à la boucle locale (bindHost: 127.0.0.1 sous
+    applicationConnectors et adminConnectors de grobid.yaml), ou publier le
+    conteneur en « -p 127.0.0.1:8070:8070 ». GROBID n'a aucune option
+    d'authentification à activer : le contrôle d'accès ne peut venir que d'un
+    proxy qui authentifie tout /api/* — les routes de traitement et
+    d'entraînement comprises, pas seulement /api/health — ou d'un pare-feu
+    qui restreint la source. Restreindre aussi corsAllowedOrigins, qui vaut
+    « * » par défaut.
+  reference:
+    - https://github.com/grobidOrg/grobid/blob/master/grobid-service/src/main/java/org/grobid/service/resources/HealthResource.java
+    - https://github.com/grobidOrg/grobid/blob/master/grobid-service/src/main/java/org/grobid/service/main/GrobidServiceApplication.java
+    - https://github.com/grobidOrg/grobid/blob/master/grobid-home/config/grobid.yaml
+    - https://github.com/grobidOrg/grobid/blob/master/doc/Grobid-service.md
+    - https://github.com/grobidOrg/grobid/pull/1373
+  metadata:
+    max-request: 1
+    vendor: grobidorg
+    product: grobid
+  tags: ai,ml,rag,grobid,pdf,document-parsing,exposure,unauth,misconfig
+
+http:
+  # Une seule lecture : la sonde de disponibilité. Le gestionnaire lit des
+  # drapeaux et des compteurs déjà en mémoire ; il n'emprunte aucune engine
+  # au pool et ne charge aucun modèle.
+  #
+  # Rien d'autre n'est demandé. POST /api/processFulltextDocument et ses
+  # voisines feraient tourner les modèles, POST /api/modelTraining lancerait
+  # un entraînement : c'est l'abus que le constat signale, pas ce qui
+  # l'établit. GET /api/version ({"version","revision"}) et GET /api/isalive
+  # (« true » en text/plain) sont trop génériques pour nommer le produit.
+  - method: GET
+    path:
+      - "{{BaseURL}}/api/health"
+
+    matchers-condition: and
+    matchers:
+      # Trois expressions, et le corps doit porter les trois. Des expressions
+      # plutôt que des mots parce que ObjectNode écrit compact et qu'un
+      # intermédiaire qui réindente ce qu'il relaie en ferait une autre forme :
+      # les \s* lisent les deux.
+      - type: regex
+        part: body
+        regex:
+          # L'ancrage : l'objet est la réponse entière et s'ouvre sur l'une de
+          # ses clés de racine — initialized, que le gestionnaire pose en
+          # premier, ou une autre quand un relais les réordonne. Il écarte la
+          # page HTML qui cite la sonde, l'objet rangé sous une clé étrangère
+          # et l'objet cité dans une chaîne.
+          - '^\s*\{\s*"(?:initialized|ready|pool|models|grobidHomeConfigured|initializationError)"\s*:'
+          # Les deux clés propres au produit, avec la forme de leur valeur.
+          - '"grobidHomeConfigured"\s*:\s*(?:true|false)\b'
+          - '"totalLoaded"\s*:\s*\d+'
+        condition: and
+
+      # 200 quand le service est prêt, 503 quand il ne l'est pas : les deux
+      # sont la sonde rendue à l'anonyme. Un 401 ou un 403 d'un relais n'en
+      # sont pas.
+      - type: status
+        status:
+          - 200
+          - 503
+
+    extractors:
+      # Les modèles chargés, par leur nom (models.loaded est un objet nom →
+      # moteur), et l'erreur d'initialisation quand le gestionnaire la pose.
+      # Un seul extracteur pour les deux : nuclei émet une ligne de résultat
+      # par extracteur nommé, et le constat est un.
+      - type: json
+        part: body
+        name: health
+        json:
+          - ".models.loaded | keys[]"
+          - ".initializationError // empty"

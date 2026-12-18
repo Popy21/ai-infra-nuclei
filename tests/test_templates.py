@@ -67878,3 +67878,491 @@ def test_bolt_diy_matcher_compiles_and_fires_against_a_live_server():
     assert not any(path.split("?", 1)[0] in BOLT_DIY_ACTION_ROUTES
                    for _, path, _, _, _ in seen), (
         "une sonde du pack appelle une route qui fait agir l'instance")
+
+
+# --------------------------------------------------------------------------
+# GROBID (grobidOrg/grobid, ex-kermitt2/grobid) : grobid-service, application
+# Dropwizard, sert tout /api/* sur :8070 sans aucune authentification. GET
+# /api/health, la sonde de disponibilité, rend un objet JSON propre au
+# produit — grobidHomeConfigured et models.totalLoaded n'existent nulle part
+# ailleurs —, avec 200 si le service est prêt et 503 sinon.
+#
+# Ce que cette section amarre, et qui ne se devine pas :
+#
+#   - les corps sont ceux d'une réplique lancée le 2026-12-18 :
+#     HealthResource.java de la release 0.9.1 (identique sur master), compilé
+#     sans retouche contre Dropwizard 5.0.1 avec les BOM Jetty 12.1.9 et
+#     Jackson 2.21.4 de build.gradle, des bouchons de TaggerFactory,
+#     GrobidPoolingFactory, GrobidRestService et de la configuration, et le
+#     bloc server: de grobid-home/config/grobid.yaml repris tel quel ;
+#   - les noms de modèles, les compteurs et les messages d'échec sont ceux que
+#     les bouchons rendent ; ce que la réplique établit, c'est la forme :
+#     ObjectNode écrit compact, sans saut de ligne final, dans l'ordre
+#     d'insertion — initialized, ready, pool, models, grobidHomeConfigured —,
+#     et initializationError ne vient, en dernier, que lorsqu'il est posé ;
+#   - Response.type(MediaType.APPLICATION_JSON) l'emporte sur le @Produces de
+#     la classe : Content-Type « application/json », sans charset ;
+#   - 503 pour un modèle en échec, pour un pool absent (compteurs à -1) et
+#     pour un grobidHome nul ; 200 en chargement paresseux, loaded vide ;
+#   - grobid.yaml pose registerDefaultExceptionMappers: false : hors des
+#     routes, c'est la page HTML de Jetty qui répond (« HTTP ERROR 404 Not
+#     Found »), et une autre méthode sur /api/health rend un 405 HTML avec
+#     « Allow: GET,OPTIONS » ;
+#   - avant 0.9.0 (pull request 1373), la route rendait
+#     Response.ok().build() : un 200 vide, que le template ne lit pas ;
+#   - le template puis le pack entier (nuclei v3.6.2) ont été lancés contre
+#     la réplique : seul ce template conclut, une fois, sur 200 comme sur 503.
+
+GROBID_TEMPLATE = os.path.join(TEMPLATES_DIR, "exposure",
+                               "grobid-service-health-exposed.yaml")
+
+GROBID_ROUTE = "/api/health"
+# Les routes qui font travailler l'instance (traitement de PDF, entraînement).
+# GET /api/model n'y est pas : c'est une lecture, et le template HolmesGPT du
+# pack la lit pour son propre produit.
+GROBID_ACTION_ROUTES = (
+    "/api/processFulltextDocument", "/api/processHeaderDocument",
+    "/api/processReferences", "/api/processCitation",
+    "/api/processCitationList", "/api/processFulltextAssetDocument",
+    "/api/annotatePDF", "/api/modelTraining", "/api/killTraining")
+
+# Verbatim, réplique : GET /api/health dans cinq états.
+GROBID_READY_BODY = (
+    '{"initialized":true,"ready":true,"pool":{"initialized":true,"a'
+    'ctive":0,"idle":1,"maxActive":10},"models":{"loaded":{"segment'
+    'ation":"wapiti","header":"wapiti","name/header":"wapiti","date'
+    '":"wapiti","affiliation-address":"wapiti","fulltext":"wapiti",'
+    '"citation":"wapiti","reference-segmenter":"wapiti"},"failed":{'
+    '},"totalLoaded":8,"totalFailed":0},"grobidHomeConfigured":true'
+    '}')
+GROBID_MODEL_FAILED_BODY = (
+    '{"initialized":false,"ready":false,"pool":{"initialized":true,'
+    '"active":0,"idle":1,"maxActive":10},"models":{"loaded":{"segme'
+    'ntation":"wapiti","header":"wapiti","name/header":"wapiti","da'
+    'te":"wapiti","affiliation-address":"wapiti","citation":"wapiti'
+    '","reference-segmenter":"wapiti"},"failed":{"fulltext":"Model '
+    'file does not exists or a directory: grobid-home/models/fullte'
+    'xt/model.wapiti"},"totalLoaded":7,"totalFailed":1},"grobidHome'
+    'Configured":true,"initializationError":"Models failed to load:'
+    ' fulltext"}')
+GROBID_UNINITIALIZED_BODY = (
+    '{"initialized":false,"ready":false,"pool":{"initialized":false'
+    ',"active":-1,"idle":-1,"maxActive":-1},"models":{"loaded":{},"'
+    'failed":{},"totalLoaded":0,"totalFailed":0},"grobidHomeConfigu'
+    'red":true,"initializationError":"An unexpected exception occur'
+    's when initiating the grobid engine: java.lang.UnsatisfiedLink'
+    'Error"}')
+GROBID_LAZY_BODY = (
+    '{"initialized":true,"ready":true,"pool":{"initialized":true,"a'
+    'ctive":0,"idle":1,"maxActive":10},"models":{"loaded":{},"faile'
+    'd":{},"totalLoaded":0,"totalFailed":0},"grobidHomeConfigured":'
+    'true}')
+GROBID_NO_HOME_BODY = (
+    '{"initialized":true,"ready":false,"pool":{"initialized":true,"'
+    'active":0,"idle":1,"maxActive":10},"models":{"loaded":{"segmen'
+    'tation":"wapiti","header":"wapiti","name/header":"wapiti","dat'
+    'e":"wapiti","affiliation-address":"wapiti","fulltext":"wapiti"'
+    ',"citation":"wapiti","reference-segmenter":"wapiti"},"failed":'
+    '{},"totalLoaded":8,"totalFailed":0},"grobidHomeConfigured":fal'
+    'se}')
+GROBID_READY_MODELS = ["affiliation-address", "citation", "date", "fulltext",
+                       "header", "name/header", "reference-segmenter",
+                       "segmentation"]
+
+# Verbatim, réplique : les voisines de la sonde.
+GROBID_VERSION_BODY = '{"version":"0.9.1","revision":"0.9.1"}'
+GROBID_ISALIVE_BODY = "true"
+
+
+def grobid_jetty_error(code, reason, uri):
+    """La page d'erreur HTML de Jetty 12, telle que la réplique la rend."""
+    return (
+        '<html>\n<head>\n<meta http-equiv="Content-Type" '
+        'content="text/html;charset=ISO-8859-1"/>\n'
+        "<title>Error %d %s</title>\n</head>\n<body>\n"
+        "<h2>HTTP ERROR %d %s</h2>\n<table>\n"
+        "<tr><th>URI:</th><td>%s</td></tr>\n"
+        "<tr><th>STATUS:</th><td>%d</td></tr>\n"
+        "<tr><th>MESSAGE:</th><td>%s</td></tr>\n"
+        "</table>\n\n</body>\n</html>\n") % (code, reason, code, reason, uri,
+                                             code, reason)
+
+
+GROBID_NOT_FOUND_BODY = grobid_jetty_error(
+    404, "Not Found", "http://127.0.0.1:18070/api/nope")
+GROBID_METHOD_NOT_ALLOWED_BODY = grobid_jetty_error(
+    405, "Method Not Allowed", "http://127.0.0.1:18070/api/health")
+
+# Un intermédiaire qui réindente, puis un relais qui réordonne les clés.
+GROBID_REINDENTED_BODY = (
+    json.dumps(json.loads(GROBID_MODEL_FAILED_BODY), indent=2) + "\n")
+GROBID_REORDERED_BODY = json.dumps(
+    dict(sorted(json.loads(GROBID_READY_BODY).items())),
+    separators=(",", ":"))
+
+# La sonde rangée sous une clé étrangère, citée dans une chaîne, citée dans
+# une page.
+GROBID_WRAPPED_BODY = '{"grobid":' + GROBID_READY_BODY + "}"
+GROBID_QUOTED_IN_JSON_BODY = json.dumps(
+    {"body": GROBID_READY_BODY}, separators=(",", ":"))
+GROBID_QUOTED_IN_HTML_BODY = (
+    "<html><body><pre>" + GROBID_READY_BODY + "</pre></body></html>")
+# L'une des deux clés sans l'autre, puis les deux noms cités en prose.
+GROBID_NO_TOTAL_LOADED_BODY = GROBID_READY_BODY.replace(
+    '"totalLoaded":8,', "")
+GROBID_NO_HOME_KEY_BODY = GROBID_READY_BODY.replace(
+    ',"grobidHomeConfigured":true', "")
+GROBID_KEYS_IN_PROSE_BODY = (
+    '{"ready":true,"note":"grobidHomeConfigured and totalLoaded are GROBID '
+    'readiness fields"}')
+# Les sondes de santé d'autres services.
+GROBID_OTHER_ACTUATOR_BODY = '{"status":"UP"}'
+GROBID_OTHER_HEALTH_BODY = (
+    '{"initialized":true,"ready":true,"models":{"loaded":["en_core_web_sm"]}}')
+# La même route avant 0.9.0, puis le refus d'un proxy placé devant.
+GROBID_LEGACY_BODY = ""
+GROBID_PROXY_DENIED_BODY = (
+    '<html><head><title>401 Authorization Required</title></head>'
+    '<body><center><h1>401 Authorization Required</h1></center></body></html>')
+
+
+def grobid_block():
+    doc = load(GROBID_TEMPLATE)
+    blocks = [b for b in (doc.get("http") or [])
+              if "{{BaseURL}}%s" % GROBID_ROUTE in (b.get("path") or [])]
+    assert blocks, "le template ne lit pas GET /api/health"
+    return blocks[0]
+
+
+def grobid_fires(body, status=200):
+    """
+    Sémantique nuclei d'un bloc à une seule requête : chaque matcher est évalué
+    contre la part qu'il déclare, et matchers-condition les joint.
+    """
+    block = grobid_block()
+
+    verdicts = []
+    for matcher in block.get("matchers") or []:
+        if matcher.get("type") == "status":
+            verdicts.append(status in (matcher.get("status") or []))
+        else:
+            assert matcher.get("part") == "body", matcher
+            verdicts.append(body_matcher_hits(matcher, body))
+    assert verdicts, "bloc sans matcher"
+
+    if block.get("matchers-condition") == "or":
+        return any(verdicts)
+    return all(verdicts)
+
+
+def test_grobid_fixtures_hold_the_bodies_read_on_the_replica():
+    for body, size, digest in (
+            (GROBID_READY_BODY, 373,
+             "4d1cf44a2636cd2c70d8a3060ad4fc534571e9980258ba6fea4c603eace0309e"),
+            (GROBID_MODEL_FAILED_BODY, 507,
+             "a808819c4d566dea9775340e247c9566874b064c9ce26b42efd6f44465ee1729"),
+            (GROBID_UNINITIALIZED_BODY, 317,
+             "43e48fc7842b60a525196c417c29c7f13c57abf7f981089bc958a9213e3757ed"),
+            (GROBID_LAZY_BODY, 191,
+             "33823897c632e640b2e2aa2025a8898655d19be86ad0381f24bc67f7f88bae8b"),
+            (GROBID_NO_HOME_BODY, 375,
+             "630bf66a58e076bd393331eb1600f3804497ce590fca1a651f4b55ee610fcff7"),
+            (GROBID_NOT_FOUND_BODY, 351,
+             "ebf292c0d83f0a2460ed89fb45025b218a16d630b7696a697409319dfce164eb"),
+            (GROBID_METHOD_NOT_ALLOWED_BODY, 380,
+             "e14396ebe9050c6667c43f7bbe9b1d2fcf9b9ddf4a9f702f260fd2cdd642c502")):
+        assert len(body.encode()) == size, "la taille relevée sur la réplique"
+        assert hashlib.sha256(body.encode()).hexdigest() == digest, (
+            "le corps n'est plus, octet pour octet, celui que la réplique a "
+            "rendu")
+
+    root = ["initialized", "ready", "pool", "models", "grobidHomeConfigured"]
+    for body, keys, ready in (
+            (GROBID_READY_BODY, root, True),
+            (GROBID_LAZY_BODY, root, True),
+            (GROBID_NO_HOME_BODY, root, False),
+            (GROBID_MODEL_FAILED_BODY, root + ["initializationError"], False),
+            (GROBID_UNINITIALIZED_BODY, root + ["initializationError"],
+             False)):
+        health = json.loads(body)
+        assert list(health) == keys, (
+            "les clés de la racine, dans l'ordre où ObjectNode les insère")
+        assert health["ready"] is ready
+        assert list(health["pool"]) == ["initialized", "active", "idle",
+                                        "maxActive"]
+        assert list(health["models"]) == ["loaded", "failed", "totalLoaded",
+                                          "totalFailed"]
+        assert health["models"]["totalLoaded"] == len(
+            health["models"]["loaded"])
+        assert health["models"]["totalFailed"] == len(
+            health["models"]["failed"])
+        assert body.startswith('{"initialized":') and not body.endswith("\n")
+    assert sorted(json.loads(GROBID_READY_BODY)["models"]["loaded"]) == (
+        GROBID_READY_MODELS)
+    assert json.loads(GROBID_UNINITIALIZED_BODY)["pool"] == {
+        "initialized": False, "active": -1, "idle": -1, "maxActive": -1}
+    assert json.loads(GROBID_NO_HOME_BODY)["grobidHomeConfigured"] is False
+    assert json.loads(GROBID_VERSION_BODY) == {"version": "0.9.1",
+                                               "revision": "0.9.1"}
+
+    assert json.loads(GROBID_REINDENTED_BODY) == json.loads(
+        GROBID_MODEL_FAILED_BODY)
+    assert json.loads(GROBID_REORDERED_BODY) == json.loads(GROBID_READY_BODY)
+    assert list(json.loads(GROBID_REORDERED_BODY))[0] == "grobidHomeConfigured"
+    assert json.loads(GROBID_WRAPPED_BODY) == {
+        "grobid": json.loads(GROBID_READY_BODY)}
+    assert json.loads(GROBID_QUOTED_IN_JSON_BODY) == {
+        "body": GROBID_READY_BODY}
+    assert "totalLoaded" not in json.loads(
+        GROBID_NO_TOTAL_LOADED_BODY)["models"]
+    assert "grobidHomeConfigured" not in json.loads(GROBID_NO_HOME_KEY_BODY)
+
+
+def test_grobid_probe_reads_the_health_route_and_nothing_that_acts():
+    doc = load(GROBID_TEMPLATE)
+    assert request_routes(doc) == {("GET", GROBID_ROUTE)}, (
+        "le template ne lit que GET /api/health : /api/processFulltextDocument "
+        "ferait tourner les modèles, /api/modelTraining lancerait un "
+        "entraînement")
+    assert len(doc["http"]) == 1
+    block = grobid_block()
+    assert str(block.get("method", "GET")).upper() == "GET", (
+        "Jersey rend un 405 à POST, PUT et DELETE sur /api/health")
+    assert block.get("path") == ["{{BaseURL}}%s" % GROBID_ROUTE]
+    assert not block.get("body") and not block.get("raw")
+    assert not block.get("headers"), (
+        "aucun en-tête : c'est l'accès anonyme direct qui est constaté")
+    assert not block.get("redirects") and not block.get("host-redirects")
+
+    info = doc["info"]
+    meta = info.get("metadata") or {}
+    assert meta.get("max-request") == 1
+    assert meta.get("vendor") == "grobidorg"
+    assert meta.get("product") == "grobid"
+    assert info["severity"] == "medium"
+    description = re.sub(r"\s+", " ", info["description"])
+    for marker in (
+            "grobidOrg/grobid", "kermitt2/grobid", "RESOURCES = \"/api\"",
+            'environment.jersey().setUrlPattern(RESOURCES + "/*")',
+            "GrobidMetricsFilter", "AuthDynamicFeature",
+            "GROBID is a stateless API with no cookies/auth",
+            "8070", "8071", 'corsAllowedOrigins: "*"', '@Path("health")',
+            "int status = ready ? 200 : 503", "grobidHomeConfigured",
+            "totalLoaded", "initializationError", "0.9.0", "0.9.1",
+            "Response.ok().build()", "373 octets"):
+        assert marker in description, f"la description perd {marker}"
+    impact = re.sub(r"\s+", " ", info["impact"])
+    for marker in ("/api/processFulltextDocument", "/api/modelTraining",
+                   "maxActive", "initializationError"):
+        assert marker in impact, f"l'impact perd {marker}"
+    remediation = re.sub(r"\s+", " ", info["remediation"])
+    for marker in ("bindHost: 127.0.0.1", "-p 127.0.0.1:8070:8070", "proxy",
+                   "corsAllowedOrigins"):
+        assert marker in remediation, f"la remédiation perd {marker}"
+
+
+def test_grobid_matcher_rests_on_both_product_keys_on_200_and_503():
+    block = grobid_block()
+    assert block.get("matchers-condition") == "and"
+    matchers = block.get("matchers") or []
+    assert [m.get("type") for m in matchers] == ["regex", "status"]
+    assert matchers[0].get("condition") == "and"
+    assert matchers[1].get("status") == [200, 503], (
+        "la sonde répond 503 quand le service n'est pas prêt : c'est la même "
+        "exposition")
+    expressions = matchers[0].get("regex") or []
+    assert len(expressions) == 3
+    assert expressions[0].startswith("^"), (
+        "l'ancrage : l'objet est la réponse entière")
+    assert any('"grobidHomeConfigured"' in e for e in expressions[1:])
+    assert any('"totalLoaded"' in e for e in expressions[1:])
+
+    for body, status, why in (
+            (GROBID_READY_BODY, 200, "le service prêt"),
+            (GROBID_LAZY_BODY, 200, "le chargement paresseux"),
+            (GROBID_MODEL_FAILED_BODY, 503, "un modèle en échec"),
+            (GROBID_UNINITIALIZED_BODY, 503, "un pool absent"),
+            (GROBID_NO_HOME_BODY, 503, "un grobidHome nul"),
+            (GROBID_REINDENTED_BODY, 503, "la sonde réindentée"),
+            (GROBID_REORDERED_BODY, 200, "les clés réordonnées"),
+            (GROBID_READY_BODY + "\n", 200, "un saut de ligne ajouté")):
+        assert grobid_fires(body, status=status), (
+            f"le template ne reconnaît pas {why}")
+
+    for status in (401, 403, 404, 500, 502):
+        assert not grobid_fires(GROBID_READY_BODY, status=status), (
+            f"le template conclut sur un {status}")
+    for body, status, why in (
+            ("", 200, "un corps vide"),
+            ("{}", 200, "un objet vide"),
+            (GROBID_LEGACY_BODY, 200, "le 200 vide d'avant 0.9.0"),
+            (GROBID_VERSION_BODY, 200, "GET /api/version"),
+            (GROBID_ISALIVE_BODY, 200, "GET /api/isalive"),
+            ("false", 503, "GET /api/isalive hors service"),
+            (GROBID_NOT_FOUND_BODY, 404, "le 404 de Jetty"),
+            (GROBID_METHOD_NOT_ALLOWED_BODY, 405, "le 405 de Jetty"),
+            (GROBID_PROXY_DENIED_BODY, 503, "une page d'erreur de proxy"),
+            (GROBID_WRAPPED_BODY, 200, "la sonde sous une clé étrangère"),
+            (GROBID_QUOTED_IN_JSON_BODY, 200, "la sonde citée en chaîne"),
+            (GROBID_QUOTED_IN_HTML_BODY, 200, "une page HTML qui la cite"),
+            (GROBID_NO_TOTAL_LOADED_BODY, 200, "une sonde sans totalLoaded"),
+            (GROBID_NO_HOME_KEY_BODY, 200,
+             "une sonde sans grobidHomeConfigured"),
+            (GROBID_KEYS_IN_PROSE_BODY, 200, "les deux clés citées en prose"),
+            (GROBID_OTHER_ACTUATOR_BODY, 200, "l'actionneur Spring Boot"),
+            (GROBID_OTHER_HEALTH_BODY, 200,
+             "la sonde d'un autre service de modèles")):
+        assert not grobid_fires(body, status=status), (
+            f"le template conclut sur {why}")
+
+
+def test_grobid_extracts_loaded_models_and_initialization_error_at_once():
+    extractors = grobid_block().get("extractors") or []
+    assert [(e.get("type"), e.get("part"), e.get("name"), e.get("json"))
+            for e in extractors] == [
+        ("json", "body", "health",
+         [".models.loaded | keys[]", ".initializationError // empty"])], (
+        "un seul extracteur nommé : nuclei émet une ligne de résultat par "
+        "extracteur nommé, et le constat est un")
+
+
+@pytest.mark.skipif(shutil.which("nuclei") is None, reason="nuclei absent")
+def test_grobid_matcher_compiles_and_fires_against_a_live_server():
+    """
+    `grobid_fires` rejoue le matcher en Python : seul un scan contre un vrai
+    serveur dit que le moteur de nuclei lit les expressions pareil, que
+    l'extracteur rend les modèles et l'erreur d'initialisation en une seule
+    ligne, qu'il n'émet qu'un GET sur /api/health — jamais une route de
+    traitement ni d'entraînement —, et qu'aucune autre sonde du pack ne
+    conclut sur une instance GROBID.
+
+    Le serveur de test répond comme la réplique a répondu : la page HTML de
+    Jetty hors des routes, un 405 HTML avec Allow pour une autre méthode.
+    """
+    def scan(payload, status=200, templates=GROBID_TEMPLATE):
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                length = int(self.headers.get("content-length") or 0)
+                if length:
+                    self.rfile.read(length)
+                seen.append((self.command, self.path,
+                             self.headers.get("Cookie"),
+                             self.headers.get("Authorization")))
+                path = self.path.split("?", 1)[0]
+                routes = {
+                    GROBID_ROUTE: (status, payload, "application/json"),
+                    "/api/version": (200, GROBID_VERSION_BODY,
+                                     "application/json"),
+                    "/api/isalive": (200, GROBID_ISALIVE_BODY, "text/plain"),
+                }
+                if path in routes:
+                    if self.command in ("GET", "HEAD"):
+                        self.reply(*routes[path])
+                    else:
+                        self.reply(405, grobid_jetty_error(
+                            405, "Method Not Allowed",
+                            "http://%s%s" % (self.headers.get("Host"), path)),
+                            "text/html;charset=iso-8859-1",
+                            allow="GET,OPTIONS")
+                else:
+                    self.reply(404, grobid_jetty_error(
+                        404, "Not Found",
+                        "http://%s%s" % (self.headers.get("Host"), path)),
+                        "text/html;charset=iso-8859-1")
+
+            do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = do_GET
+            do_OPTIONS = do_GET
+
+            def reply(self, code, body, content_type, allow=None):
+                data = body.encode()
+                self.send_response_only(code)
+                if allow:
+                    self.send_header("Allow", allow)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+
+        class Server(http.server.ThreadingHTTPServer):
+            # Sous le pack entier, nuclei ouvre plus de connexions à la fois
+            # que la file d'attente par défaut (5) n'en garde.
+            request_queue_size = 128
+            daemon_threads = True
+
+        server = Server(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            r = subprocess.run(
+                ["nuclei", "-t", templates,
+                 "-u", "http://127.0.0.1:%d" % server.server_port,
+                 "-duc", "-auth=false", "-jsonl", "-silent", "-omit-raw"],
+                capture_output=True, text=True, timeout=180,
+                stdin=subprocess.DEVNULL,
+            )
+        finally:
+            server.shutdown()
+            server.server_close()
+        assert r.returncode == 0, r.stdout + r.stderr
+        lines = [json.loads(line) for line in r.stdout.splitlines()
+                 if line.strip()]
+        return seen, [(item.get("template-id"),
+                       sorted(item.get("extracted-results") or []))
+                      for item in lines]
+
+    seen, hits = scan(GROBID_READY_BODY)
+    assert seen == [("GET", GROBID_ROUTE, None, None)], (
+        f"un GET sur /api/health, sans cookie ni autorisation — {seen}")
+    assert hits == [("grobid-service-health-exposed", GROBID_READY_MODELS)], (
+        hits)
+
+    for payload, status, extracted in (
+            (GROBID_MODEL_FAILED_BODY, 503,
+             sorted([m for m in GROBID_READY_MODELS if m != "fulltext"]
+                    + ["Models failed to load: fulltext"])),
+            (GROBID_UNINITIALIZED_BODY, 503,
+             ["An unexpected exception occurs when initiating the grobid "
+              "engine: java.lang.UnsatisfiedLinkError"]),
+            (GROBID_LAZY_BODY, 200, []),
+            (GROBID_REINDENTED_BODY, 503,
+             sorted([m for m in GROBID_READY_MODELS if m != "fulltext"]
+                    + ["Models failed to load: fulltext"])),
+            (GROBID_REORDERED_BODY, 200, GROBID_READY_MODELS)):
+        seen, hits = scan(payload, status=status)
+        assert hits == [("grobid-service-health-exposed", extracted)], (
+            payload[:80], status, hits)
+        assert not any(command != "GET" or path != GROBID_ROUTE
+                       for command, path, _, _ in seen), seen
+
+    for payload, status in (
+            (GROBID_READY_BODY, 401),
+            (GROBID_READY_BODY, 502),
+            (GROBID_LEGACY_BODY, 200),
+            (GROBID_PROXY_DENIED_BODY, 503),
+            (GROBID_WRAPPED_BODY, 200),
+            (GROBID_QUOTED_IN_JSON_BODY, 200),
+            (GROBID_NO_TOTAL_LOADED_BODY, 200),
+            (GROBID_NO_HOME_KEY_BODY, 200),
+            (GROBID_KEYS_IN_PROSE_BODY, 200),
+            (GROBID_OTHER_ACTUATOR_BODY, 200)):
+        _, hits = scan(payload, status=status)
+        assert hits == [], (payload[:80], status, hits)
+
+    # Le pack entier contre le même serveur : seul ce template conclut, et
+    # personne n'appelle une route qui fait travailler l'instance.
+    for payload, status in ((GROBID_READY_BODY, 200),
+                            (GROBID_MODEL_FAILED_BODY, 503)):
+        seen, hits = scan(payload, status=status, templates=TEMPLATES_DIR)
+        assert [template for template, _ in hits] == [
+            "grobid-service-health-exposed"], hits
+        assert not any(path.split("?", 1)[0] in GROBID_ACTION_ROUTES
+                       for _, path, _, _ in seen), (
+            "une sonde du pack appelle une route qui fait agir l'instance")
