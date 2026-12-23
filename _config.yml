@@ -1,0 +1,8 @@
+title: ai-infra-nuclei
+description: Templates nuclei pour les expositions d'infrastructure IA, maintenus par Hydra Security.
+theme: jekyll-theme-minimal
+plugins:
+  - jekyll-sitemap
+exclude:
+  - tests
+  - scripts

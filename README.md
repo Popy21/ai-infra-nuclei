@@ -257,6 +257,12 @@ d'état, ni ne consomme de ressource au-delà d'une requête. À n'utiliser que 
 une infrastructure que vous possédez ou pour laquelle vous avez une autorisation
 écrite.
 
+## Qui maintient ce pack
+
+Adel Bouachraoui, fondateur de [Hydra Security](https://hydrasecurity.fr/) (tests d'intrusion).
+Pour situer un scan par rapport à un test d'intrusion :
+[scan de vulnérabilités ou test d'intrusion](https://hydrasecurity.fr/guides/scan-vulnerabilites-ou-test-intrusion).
+
 ## Licence
 
 MIT
